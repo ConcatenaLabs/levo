@@ -3,7 +3,7 @@
 A Lightning sale's addresses are derived from the scripts in lnsale.py. A lot
 locked under one byte of difference sits at an address the new bytes no
 longer derive, so the addresses are frozen here. A mismatch is a migration,
-never a refresh: see CLAUDE.md on vectors. test_lnsale_node.py proves what the
+never a refresh: see CONTRIBUTING.md. test_lnsale_node.py proves what the
 scripts allow and refuse on a real chain.
 """
 
