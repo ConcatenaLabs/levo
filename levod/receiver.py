@@ -50,7 +50,11 @@ Settings, from the environment:
                              holdinvoice plugin (seqln's contrib/holdinvoice-seq).
   LEVO_RECEIVER_LEVO         the levod that lists the sales, e.g. http://127.0.0.1:8099
   LEVO_RECEIVER_SLUGS        the sales (slugs) this receiver serves, comma separated
-                             (empty: any sale naming its key)
+                             (required; the receiver refuses to start without it)
+  LEVO_RECEIVER_MAX_BOND_ATOMS   the largest fee pot (bond_atoms) a served sale may ask
+                             this receiver to fund from its own coins (default 100000)
+  LEVO_RECEIVER_BOND_ASSET   64-hex asset id of the only bond asset this receiver funds
+                             (optional; when set, any other bond_asset is refused)
   LEVO_RECEIVER_RPC_URL      the Sequentia node (and _USER/_PASSWORD or _COOKIE)
   LEVO_RECEIVER_HRP          the chain's address prefix (default tb)
   LEVO_RECEIVER_STATE        where it keeps its orders and their secrets (mode 600)
@@ -79,6 +83,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -96,6 +101,24 @@ import tx as TX  # noqa: E402
 # A lot is never locked with less than this left between the invoice's expiry
 # and the lock's timeout.
 MIN_MARGIN_SECONDS = 1800
+
+# The largest fee pot (bond_atoms) a sale's terms may ask this receiver to fund
+# out of its own coins unless LEVO_RECEIVER_MAX_BOND_ATOMS raises or lowers it.
+# What the delivery's fee leaves of the pot goes to the buyer's refund address,
+# so a cap bounds what any single lock can ever take from the receiver's key.
+DEFAULT_MAX_BOND_ATOMS = 100_000
+
+# Final-hop CLTV delta (in Bitcoin blocks) requested on invoices this receiver
+# issues, and the minimum remaining incoming HTLC CLTV margin required before
+# locking or releasing tokens on chain or through Arca.
+INVOICE_CLTV_BLOCKS = 40
+MIN_HTLC_CLTV_BLOCKS = 12
+MIN_VEST_CLTV_BLOCKS = 18
+
+# The most of levod's project answer this process reads, and the configuration
+# refusal exit code matching systemd's RestartPreventExitStatus.
+MAX_SALE_ANSWER = 262_144
+BAD_CONFIG_EXIT = 78
 
 # A vesting lot is paid as a vesting claim only while the vesting date is at
 # least this far ahead (median time): the claim's round must be final before
@@ -134,16 +157,19 @@ class Cln:
         self.cmd = shlex.split(command)
 
     def call(self, method, **kw):
-        args = self.cmd + ["-k", method] + ["%s=%s" % (k, v) for k, v in kw.items()]
+        args = self.cmd + ["-N", "none", "-k", method] + ["%s=%s" % (k, v) for k, v in kw.items()]
         r = subprocess.run(args, capture_output=True, text=True, timeout=60)
         if r.returncode != 0:
             raise ReceiverError("the Lightning node refused %s: %s"
                                 % (method, (r.stdout or r.stderr).strip()[:300]))
         return json.loads(r.stdout)
 
-    def invoice(self, amount_msat, label, description, expiry, preimage):
-        r = self.call("invoice", amount_msat=amount_msat, label=label, description=description,
-                      expiry=expiry, preimage=preimage)
+    def invoice(self, amount_msat, label, description, expiry, preimage, cltv=INVOICE_CLTV_BLOCKS):
+        kw = dict(amount_msat=amount_msat, label=label, description=description,
+                  expiry=expiry, preimage=preimage)
+        if cltv is not None:
+            kw["cltv"] = int(cltv)
+        r = self.call("invoice", **kw)
         return {"payment_hash": r["payment_hash"], "bolt11": r["bolt11"],
                 "expires_at": int(r["expires_at"])}
 
@@ -207,7 +233,8 @@ class Arca:
 
 class Receiver:
     def __init__(self, secret, ln, node, sale_of, state_path, slugs=None, invoice_expiry=600,
-                 fee_atoms=None, now=time.time, arca=None, vest_days=30):
+                 fee_atoms=None, now=time.time, arca=None, vest_days=30,
+                 max_bond_atoms=DEFAULT_MAX_BOND_ATOMS, bond_asset=None):
         self.secret = int(secret, 16) if isinstance(secret, str) else int(secret)
         self.xonly = EC.xonly_pubkey(self.secret).hex()
         # The receiver's own coins rest at its key's taproot output, spent by key.
@@ -216,9 +243,22 @@ class Receiver:
         self.node = node
         self.sale_of = sale_of               # slug -> (covenant.SaleTerms, {txid, vout, atoms})
         self.state_path = Path(state_path)
-        self.slugs = set(slugs) if slugs else None
+        if isinstance(slugs, str):
+            slugs = [s.strip() for s in slugs.split(",") if s.strip()]
+        self.slugs = {str(s).strip() for s in (slugs or ()) if str(s).strip()}
+        if not self.slugs:
+            raise ReceiverError("name at least one sale for this receiver to serve "
+                                "(LEVO_RECEIVER_SLUGS); an open receiver is refused")
         self.invoice_expiry = int(invoice_expiry)
         self.fee_atoms = fee_atoms
+        self.max_bond_atoms = int(DEFAULT_MAX_BOND_ATOMS if max_bond_atoms is None else max_bond_atoms)
+        if self.max_bond_atoms <= 0:
+            raise ReceiverError("the receiver's maximum fee pot (LEVO_RECEIVER_MAX_BOND_ATOMS) "
+                                "must be positive")
+        try:
+            self.bond_asset = C._hex32(bond_asset, "bond_asset") if bond_asset else None
+        except ValueError as e:
+            raise ReceiverError(str(e))
         self.now = now
         self.arca = arca
         self.vest_days = int(vest_days)
@@ -232,6 +272,7 @@ class Receiver:
             self.lots = json.loads(self.state_path.read_text()).get("lots", {})
 
     def _save(self):
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
         tmp = self.state_path.with_suffix(".tmp")
         old = os.umask(0o077)
         try:
@@ -241,15 +282,30 @@ class Receiver:
         os.replace(tmp, self.state_path)
 
     def _sale(self, slug):
-        if self.slugs is not None and slug not in self.slugs:
+        if slug not in self.slugs:
             raise ReceiverError("this receiver does not serve the sale %r" % slug)
         terms, funding = self.sale_of(slug)
-        if terms.lightning is None:
+        ln = terms.lightning
+        if ln is None:
             raise ReceiverError("that sale is not paid over Lightning")
-        if terms.lightning.receiver_xonly != self.xonly:
+        if ln.receiver_xonly != self.xonly:
             raise ReceiverError("that sale names another receiver key")
-        if terms.lightning.timeout_seconds < self.invoice_expiry + MIN_MARGIN_SECONDS:
+        if ln.timeout_seconds < self.invoice_expiry + MIN_MARGIN_SECONDS:
             raise ReceiverError("the sale's lock timeout is too short for this receiver's invoices")
+        if self.bond_asset and ln.bond_asset != self.bond_asset:
+            raise ReceiverError("that sale's fee pot is in %s, not %s"
+                                % (ln.bond_asset, self.bond_asset))
+        fee = self._fee(terms)
+        if fee <= 0 or fee > ln.fee_allowance:
+            raise ReceiverError("the receiver's fee (%d atoms) must be positive and within the "
+                                "sale's fee allowance (%d atoms)" % (fee, ln.fee_allowance))
+        if ln.bond_atoms <= fee:
+            raise ReceiverError("the sale's fee pot (%d atoms) must exceed the delivery fee "
+                                "(%d atoms)" % (ln.bond_atoms, fee))
+        if ln.bond_atoms > self.max_bond_atoms:
+            raise ReceiverError("the sale's fee pot (%d atoms) exceeds this receiver's cap of "
+                                "%d atoms (LEVO_RECEIVER_MAX_BOND_ATOMS)"
+                                % (ln.bond_atoms, self.max_bond_atoms))
         return terms, C.derive(terms), funding
 
     def _fee(self, terms):
@@ -271,6 +327,8 @@ class Receiver:
         token_atoms = int(token_atoms)
         if token_atoms < terms.min_lot:
             raise ReceiverError("below the sale's minimum")
+        if terms.total_atoms and token_atoms > terms.total_atoms:
+            raise ReceiverError("above the sale's total allocation")
         L._witness(bytes.fromhex(dest_spk))
         L._witness(bytes.fromhex(refund_spk))
         vest = None
@@ -291,6 +349,8 @@ class Receiver:
                 raise ReceiverError(str(e))
             vest = terms.lightning.vest_locktime
         sats = terms.lightning.sats_for(token_atoms)
+        if sats <= 0:
+            raise ReceiverError("the lot's BTC price must be at least one satoshi")
         preimage = secrets.token_bytes(32)
         h = hashlib.sha256(preimage).hexdigest()
         # Held before the invoice exists, so no payment can arrive unheld.
@@ -300,10 +360,14 @@ class Receiver:
                               preimage.hex())
         if inv["payment_hash"] != h:
             raise ReceiverError("the Lightning node made an invoice under another hash")
+        ln = terms.lightning
         rec = {"slug": slug, "token_atoms": token_atoms, "dest_spk": dest_spk,
                "refund_spk": refund_spk, "sats": sats, "bolt11": inv["bolt11"],
                "expires_at": inv["expires_at"], "state": "issued", "preimage": preimage.hex(),
-               "created_at": int(self.now())}
+               "created_at": int(self.now()), "token_asset": terms.token_asset,
+               "sale_spk": cov.spk_hex, "bond_asset": ln.bond_asset,
+               "bond_atoms": ln.bond_atoms, "fee_atoms": self._fee(terms),
+               "fee_allowance": ln.fee_allowance, "timeout_seconds": ln.timeout_seconds}
         if vest:
             rec.update(vest=vest, buyer_key=str(buyer_key).lower())
         with self.lock:
@@ -342,7 +406,7 @@ class Receiver:
                 sys.stderr.write("receiver: the Arca wallet's sync failed: %s\n" % e)
         self._take_up_own_claims()
         for h, rec in list(self.lots.items()):
-            if rec["state"] not in ("issued", "reserved") + VEST_STATES:
+            if rec["state"] not in ("issued", "reserved", "claiming") + VEST_STATES:
                 continue
             try:
                 r = self._follow(h, rec)
@@ -354,20 +418,203 @@ class Receiver:
             self._save()
         return done
 
+    def _cltv_remaining(self, held):
+        """Bitcoin blocks remaining until the earliest held incoming HTLC expires,
+        or None if the node did not report both heights."""
+        exp = held.get("cltv_expiry")
+        tip = held.get("blockheight")
+        if tip is None and hasattr(self.ln, "call"):
+            try:
+                tip = (self.ln.call("getinfo") or {}).get("blockheight")
+            except Exception:
+                tip = None
+        if exp is None or tip is None:
+            return None
+        try:
+            return int(exp) - int(tip)
+        except (TypeError, ValueError):
+            return None
+
+    def _check_cltv_margin(self, held, min_blocks):
+        rem = self._cltv_remaining(held)
+        if rem is None:
+            raise ReceiverError("the Lightning node did not report the held payment's CLTV expiry")
+        if rem < int(min_blocks):
+            raise ReceiverError("the held payment expires in %d Bitcoin blocks, below the "
+                                "%d-block safety margin" % (rem, min_blocks))
+
+    def _checked_sale_for_rec(self, rec):
+        """Load the sale for `rec`, refusing if its address or bond parameters
+        drifted from what was validated when the invoice was issued."""
+        terms, cov, funding = self._sale(rec["slug"])
+        if rec.get("sale_spk") and cov.spk_hex != rec["sale_spk"]:
+            raise ReceiverError("the sale's published terms no longer derive the address this "
+                                "invoice was issued for")
+        ln = terms.lightning
+        for key, got in (("bond_asset", ln.bond_asset), ("bond_atoms", ln.bond_atoms),
+                         ("fee_allowance", ln.fee_allowance),
+                         ("timeout_seconds", ln.timeout_seconds)):
+            if rec.get(key) is not None and rec[key] != got:
+                raise ReceiverError("the sale's published %s changed after this invoice was issued"
+                                    % key)
+        return terms, cov, funding
+
+    def _lock_for_rec(self, h, rec):
+        """Rebuild the LotLock for an already-locked order from its pinned
+        record alone, falling back to `sale_of` only for pre-upgrade records
+        that did not pin `token_asset` or `sale_spk`."""
+        if (rec.get("token_asset") and rec.get("sale_spk") and rec.get("bond_asset")
+                and rec.get("fee_allowance") is not None and rec.get("timeout_seconds")
+                and rec.get("bond_atoms") is not None and rec.get("fee_atoms") is not None):
+            pinned = type("_PinnedSale", (), {
+                "token_asset": rec["token_asset"],
+                "script_pubkey": bytes.fromhex(rec["sale_spk"]),
+                "receiver": bytes.fromhex(self.xonly),
+            })()
+            lock = L.LotLock(pinned, bytes.fromhex(h), rec["dest_spk"], rec["refund_spk"],
+                             rec["bond_asset"], int(rec["fee_allowance"]),
+                             int(rec["timeout_seconds"]))
+            return lock, int(rec["bond_atoms"]), int(rec["fee_atoms"])
+        terms, cov, _ = self._checked_sale_for_rec(rec)
+        bond_atoms = int(rec.get("bond_atoms", terms.lightning.bond_atoms))
+        fee_atoms = int(rec.get("fee_atoms", self._fee(terms)))
+        return cov.lock(bytes.fromhex(h), rec["dest_spk"], rec["refund_spk"]), bond_atoms, fee_atoms
+
+    def _build_lot_claim(self, h, rec):
+        lock, bond_atoms, fee_atoms = self._lock_for_rec(h, rec)
+        return L.build_claim(lock, rec["reserve_txid"], 0, rec["token_atoms"], rec["bond_vout"],
+                             bond_atoms, bytes.fromhex(rec["preimage"]), fee_atoms)
+
+    def _broadcast_claim(self, t):
+        try:
+            return self.node.call("sendrawtransaction", t.hex())
+        except Exception as e:
+            msg = str(e).lower()
+            if any(k in msg for k in ("already in block chain", "txn-already-in-mempool",
+                                      "txn-already-known")):
+                return t.txid()
+            raise
+
+    def _claim_exists(self, claim_txid, rec):
+        """Whether `claim_txid` itself is in the node's mempool or chain.
+
+        `reserve_txid:0` being spent is NOT proof that `claim_txid` landed:
+        after the lock's timeout anyone can broadcast the signatureless
+        RE-REST spend returning the lot to the sale. Settling without checking
+        for `claim_txid` itself would take the buyer's BTC when no tokens were
+        delivered."""
+        if not claim_txid:
+            return False
+        if self.node.txout(claim_txid, 0) is not None:
+            return True
+        if self.node.txout(claim_txid, 1) is not None:
+            return True
+        try:
+            if claim_txid in (self.node.call("getrawmempool") or ()):
+                return True
+        except Exception:
+            pass
+        try:
+            if self.node.call("getrawtransaction", claim_txid):
+                return True
+        except Exception:
+            pass
+        start = rec.get("claim_height")
+        if start is not None:
+            try:
+                tip = int(self.node.call("getblockcount"))
+                for height in range(max(0, int(start)), min(tip, int(start) + 200) + 1):
+                    bh = self.node.call("getblockhash", height)
+                    blk = self.node.call("getblock", bh, 1) or {}
+                    if claim_txid in (blk.get("tx") or ()):
+                        return True
+            except Exception:
+                pass
+        return False
+
+    def _finish_claim(self, h, rec, held):
+        """Complete delivery and Lightning settlement once a claim has been
+        prepared or broadcast, retrying settlement solely from the pinned order
+        record and verifying `claim_txid` itself exists before settling."""
+        hstate = held.get("state")
+        lot = self.node.txout(rec["reserve_txid"], 0)
+        if lot is not None:
+            if int(lot.get("confirmations") or 0) < 1:
+                return None
+            if not rec.get("claim_broadcast"):
+                if hstate != "accepted":
+                    rec.pop("claim_txid", None)
+                    rec.pop("needs_settle", None)
+                    rec["state"] = "reserved"
+                    with self.lock:
+                        self._save()
+                    return None
+                try:
+                    self._check_cltv_margin(held, MIN_HTLC_CLTV_BLOCKS)
+                except ReceiverError as e:
+                    try:
+                        self.ln.cancel(h)
+                    except Exception:
+                        pass
+                    rec.pop("claim_txid", None)
+                    rec.pop("needs_settle", None)
+                    rec.update(state="reserved", error=str(e)[:300])
+                    with self.lock:
+                        self._save()
+                    return None
+            t = self._build_lot_claim(h, rec)
+            txid = self._broadcast_claim(t)
+            rec.update(claim_txid=txid, claim_broadcast=True)
+            with self.lock:
+                self._save()
+
+        txid = rec.get("claim_txid")
+        if not self._claim_exists(txid, rec):
+            # `reserve_txid:0` was spent by something other than `claim_txid`
+            # (such as RE-REST after timeout when the claim broadcast failed).
+            # Never settle the buyer's payment when the claim never landed.
+            try:
+                self.ln.cancel(h)
+            except Exception:
+                pass
+            why = "the locked lot was spent without the delivery landing on chain"
+            rec.update(state="cancelled", error=why)
+            with self.lock:
+                self._save()
+            return ("cancelled", h, why)
+
+        if hstate == "settled":
+            rec["state"] = "delivered"
+            rec.pop("error", None)
+            return ("delivered", h, txid)
+        if hstate in ("cancelled", "unknown"):
+            rec.update(state="delivered",
+                       error="the payment went away after the delivery was broadcast")
+            return ("delivered", h, txid)
+        self.ln.settle(h, rec["preimage"])
+        rec["state"] = "delivered"
+        rec.pop("error", None)
+        return ("delivered", h, txid)
+
     def _follow(self, h, rec):
         held = self.ln.held(h)
         hstate = held.get("state")
         if rec["state"] in VEST_STATES:
-            return self._follow_vest(h, rec, hstate)
+            return self._follow_vest(h, rec, held)
         if rec["state"] == "issued":
             if hstate == "accepted" and int(held.get("received_msat") or 0) >= rec["sats"] * 1000:
                 try:
                     if rec.get("vest"):
+                        self._check_cltv_margin(held, MIN_VEST_CLTV_BLOCKS)
                         return self._vest_begin(h, rec)
+                    self._check_cltv_margin(held, MIN_HTLC_CLTV_BLOCKS)
                     self._reserve(h, rec)
                 except Exception as e:
                     # A payment the receiver cannot back with a lock goes back.
-                    self.ln.cancel(h)
+                    try:
+                        self.ln.cancel(h)
+                    except Exception:
+                        pass
                     rec.update(state="cancelled", error=str(e)[:300])
                     return ("cancelled", h, str(e)[:120])
                 return ("reserved", h, rec["reserve_txid"])
@@ -379,31 +626,50 @@ class Receiver:
                 rec["state"] = "expired"
                 return ("expired", h, None)
             return None
+        if rec["state"] == "claiming" or rec.get("claim_txid"):
+            return self._finish_claim(h, rec, held)
         # reserved: deliver once the lock is in a block and the payment is still held.
         lot = self.node.txout(rec["reserve_txid"], 0)
         if lot is None:
             return None                  # not seen yet, or spent already
-        terms, cov, _ = self._sale(rec["slug"])
-        lock = cov.lock(bytes.fromhex(h), rec["dest_spk"], rec["refund_spk"])
+        lock, bond_atoms, fee_atoms = self._lock_for_rec(h, rec)
         if int(lot.get("confirmations") or 0) < 1:
             return None
         if hstate == "accepted":
+            try:
+                self._check_cltv_margin(held, MIN_HTLC_CLTV_BLOCKS)
+            except ReceiverError as e:
+                # Never release the secret onto the chain when the incoming HTLC
+                # is about to expire: fail the payment back and wait out the
+                # lock's timeout to re-rest the lot.
+                try:
+                    self.ln.cancel(h)
+                except Exception:
+                    pass
+                rec["error"] = str(e)[:300]
+                return None
             t = L.build_claim(lock, rec["reserve_txid"], 0, rec["token_atoms"], rec["bond_vout"],
-                              terms.lightning.bond_atoms, bytes.fromhex(rec["preimage"]),
-                              self._fee(terms))
-            txid = self.node.call("sendrawtransaction", t.hex())
-            rec.update(claim_txid=txid)
-            self.ln.settle(h, rec["preimage"])
-            rec["state"] = "delivered"
-            return ("delivered", h, txid)
+                              bond_atoms, bytes.fromhex(rec["preimage"]), fee_atoms)
+            try:
+                claim_height = int(self.node.call("getblockcount"))
+            except Exception:
+                claim_height = None
+            # Persist the claim state and deterministic txid BEFORE broadcasting
+            # the preimage-revealing spend, so a crash or transient settle error
+            # after sendrawtransaction still settles the held HTLC on the next poll.
+            rec.update(state="claiming", claim_txid=t.txid(), needs_settle=True)
+            if claim_height is not None:
+                rec["claim_height"] = claim_height
+            with self.lock:
+                self._save()
+            return self._finish_claim(h, rec, held)
         # The payment is gone (failed back or expired): the lot waits out its
         # timeout and goes back to the sale.
         tip = self.node.call("getblockchaininfo")
         if int(tip.get("mediantime", 0)) < self._lock_started(lot) + lock.timeout_seconds:
             return None
         t, spent = L.build_rerest(lock, rec["reserve_txid"], 0, rec["token_atoms"],
-                                  rec["bond_vout"], terms.lightning.bond_atoms, self.own_spk,
-                                  self._fee(terms))
+                                  rec["bond_vout"], bond_atoms, self.own_spk, fee_atoms)
         sighash = TX.taproot_sighash(t, spent, 1, self.node.call("getblockhash", 0),
                                      leaf_script=lock.forfeit_leaf)
         t.vin[1].witness = lock.bond.witness("forfeit", EC.schnorr_sign(sighash, self.secret))
@@ -418,9 +684,9 @@ class Receiver:
 
     def _reserve(self, h, rec):
         """Lock the lot under `h`, paying the fee and the pot from own coins."""
-        terms, cov, funding = self._sale(rec["slug"])
+        terms, cov, funding = self._checked_sale_for_rec(rec)
         ln = terms.lightning
-        fee = self._fee(terms)
+        fee = int(rec.get("fee_atoms", self._fee(terms)))
         coin = self._sale_coin(rec["slug"], cov, funding)
         own = self._own_coins(ln.bond_asset, ln.bond_atoms + fee)
         lock = cov.lock(bytes.fromhex(h), rec["dest_spk"], rec["refund_spk"])
@@ -436,7 +702,13 @@ class Receiver:
         left = int(coin["atoms"]) - rec["token_atoms"]
         self.sale_coins[rec["slug"]] = {"txid": txid, "vout": 1, "atoms": left} if left else None
         self.spent_own.update((c["txid"], c["vout"]) for c in own)
-        rec.update(state="reserved", reserve_txid=txid, bond_vout=bond_vout)
+        rec.update(state="reserved", reserve_txid=txid, bond_vout=bond_vout,
+                   token_asset=terms.token_asset, sale_spk=cov.spk_hex,
+                   bond_asset=ln.bond_asset, bond_atoms=ln.bond_atoms,
+                   fee_atoms=fee, fee_allowance=ln.fee_allowance,
+                   timeout_seconds=ln.timeout_seconds)
+        with self.lock:
+            self._save()
 
     # --- a vesting lot ------------------------------------------------------
 
@@ -451,7 +723,7 @@ class Receiver:
     def _vest_begin(self, h, rec):
         """A vesting lot's payment is held: pay the lot from the Arca wallet
         when it holds enough, else move it there from the sale first."""
-        terms, cov, funding = self._sale(rec["slug"])
+        terms, cov, funding = self._checked_sale_for_rec(rec)
         rec["paid_at"] = int(self.now())
         try:
             plan = self._plan(terms, rec)
@@ -571,48 +843,63 @@ class Receiver:
         rec.update(state="distributing", distribution_id=d["distribution"])
         return ("distributing", h, d["distribution"])
 
-    def _follow_vest(self, h, rec, hstate):
-        terms, cov, _ = self._sale(rec["slug"])
-        if rec["state"] != "distributing" and hstate != "accepted":
+    def _follow_vest(self, h, rec, held):
+        hstate = held.get("state")
+        if rec["state"] == "distributing":
+            # The vesting distribution has already been submitted: settle once
+            # the operator has released the buyer's claim, without consulting
+            # levod or re-evaluating mutable receiver configuration.
+            mine = None
+            for d in self.arca.distributions():
+                if d.get("distribution_id") == rec["distribution_id"]:
+                    mine = d
+            if mine is None or mine.get("error"):
+                return None
+            states = [c.get("state") for c in mine.get("claims") or []]
+            if not states or any(s not in ("vesting", "open", "claimed") for s in states):
+                return None
+            if hstate == "settled":
+                rec["state"] = "delivered"
+                rec.pop("error", None)
+                return ("delivered", h, rec["distribution_id"])
+            if hstate in ("cancelled", "unknown"):
+                rec.update(state="delivered", error="the payment went away after the lot was paid")
+                return ("delivered", h, rec["distribution_id"])
+            self.ln.settle(h, rec["preimage"])
+            rec["state"] = "delivered"
+            rec.pop("error", None)
+            return ("delivered", h, rec["distribution_id"])
+        if hstate != "accepted":
             # The payment went away before the lot was paid: nothing is owed.
             # What came into the Arca wallet stays there for the next lot.
             rec.update(state="cancelled", error="the payment went away before the lot was paid")
             return ("cancelled", h, None)
+        terms, cov, _ = self._checked_sale_for_rec(rec)
         if rec["state"] == "stocking":
             out = self.node.txout(rec["stock_txid"], 0)
             if out is None or int(out.get("confirmations") or 0) < 1:
                 return self._patience(h, rec)
             try:
+                self._check_cltv_margin(held, MIN_VEST_CLTV_BLOCKS)
                 self.arca.board(terms.token_asset, rec["stock_atoms"], terms.lightning.bond_asset)
             except Exception as e:
                 return self._fail_back(h, rec, e)
             rec["state"] = "boarding"
             return ("boarding", h, None)
-        if rec["state"] == "boarding":
-            try:
-                plan = self._plan(terms, rec)
-            except ReceiverError:
-                return self._patience(h, rec)     # not in yet
-            try:
-                return self._distribute(h, rec, terms, plan)
-            except Exception as e:
-                return self._fail_back(h, rec, e)
-        # distributing: settle once the operator has released the buyer's claim.
-        mine = None
-        for d in self.arca.distributions():
-            if d.get("distribution_id") == rec["distribution_id"]:
-                mine = d
-        if mine is None or mine.get("error"):
-            return None
-        states = [c.get("state") for c in mine.get("claims") or []]
-        if not states or any(s not in ("vesting", "open", "claimed") for s in states):
-            return None
-        if hstate == "accepted":
-            self.ln.settle(h, rec["preimage"])
-            rec["state"] = "delivered"
-            return ("delivered", h, rec["distribution_id"])
-        rec.update(state="delivered", error="the payment went away after the lot was paid")
-        return ("delivered", h, rec["distribution_id"])
+        # boarding: require the full vesting CLTV margin before entering an
+        # operator round distribution.
+        try:
+            self._check_cltv_margin(held, MIN_VEST_CLTV_BLOCKS)
+        except ReceiverError as e:
+            return self._fail_back(h, rec, e)
+        try:
+            plan = self._plan(terms, rec)
+        except ReceiverError:
+            return self._patience(h, rec)     # not in yet
+        try:
+            return self._distribute(h, rec, terms, plan)
+        except Exception as e:
+            return self._fail_back(h, rec, e)
 
     def _take_up_own_claims(self):
         """Once a lot it paid has vested, the project's own claims (the rest of
@@ -687,8 +974,13 @@ def _levod_sales(base):
         hit = cache.get(slug)
         if hit and hit[0] > time.time():
             return hit[1]
-        with urllib.request.urlopen("%s/api/projects/%s" % (base, slug), timeout=20) as r:
-            d = json.loads(r.read())
+        quoted = urllib.parse.quote(str(slug), safe="")
+        with urllib.request.urlopen("%s/api/projects/%s" % (base, quoted), timeout=20) as r:
+            raw = r.read(MAX_SALE_ANSWER + 1)
+        if len(raw) > MAX_SALE_ANSWER:
+            raise ReceiverError("levod's answer for %r is larger than %d bytes"
+                                % (slug, MAX_SALE_ANSWER))
+        d = json.loads(raw)
         sale = (d.get("project") or d).get("sale") or {}
         terms = C.SaleTerms.from_json(sale.get("terms"))
         f = sale.get("funding") or {}
@@ -747,20 +1039,38 @@ def main():
         print(__doc__.strip())
         return 0
     env = os.environ
-    secret = Path(env["LEVO_RECEIVER_KEY_FILE"]).read_text().strip()
-    node = RPCMOD.NodeRPC(url=env.get("LEVO_RECEIVER_RPC_URL"), user=env.get("LEVO_RECEIVER_RPC_USER"),
-                          password=env.get("LEVO_RECEIVER_RPC_PASSWORD"),
-                          cookie=env.get("LEVO_RECEIVER_RPC_COOKIE"))
-    hrp = env.get("LEVO_RECEIVER_HRP", "tb")
-    slugs = [s.strip() for s in env.get("LEVO_RECEIVER_SLUGS", "").split(",") if s.strip()] or None
-    fee = env.get("LEVO_RECEIVER_FEE_ATOMS")
-    arca = Arca(env["LEVO_RECEIVER_ARCA"]) if env.get("LEVO_RECEIVER_ARCA") else None
-    rcv = Receiver(secret, Cln(env["LEVO_RECEIVER_LIGHTNING"]), node,
-                   _levod_sales(env["LEVO_RECEIVER_LEVO"].rstrip("/")),
-                   env.get("LEVO_RECEIVER_STATE", "receiver-state.json"), slugs,
-                   int(env.get("LEVO_RECEIVER_INVOICE_EXPIRY", "600")),
-                   int(fee) if fee else None, arca=arca,
-                   vest_days=int(env.get("LEVO_RECEIVER_VEST_DAYS", "30")))
+    try:
+        key_file = (env.get("LEVO_RECEIVER_KEY_FILE") or "").strip()
+        if not key_file:
+            raise ReceiverError("set LEVO_RECEIVER_KEY_FILE to the file holding the receiver secret")
+        secret = Path(key_file).read_text().strip()
+        ln_cmd = (env.get("LEVO_RECEIVER_LIGHTNING") or "").strip()
+        if not ln_cmd:
+            raise ReceiverError("set LEVO_RECEIVER_LIGHTNING to the Lightning node's command line")
+        levo_url = (env.get("LEVO_RECEIVER_LEVO") or "").strip().rstrip("/")
+        if not levo_url:
+            raise ReceiverError("set LEVO_RECEIVER_LEVO to the levod that lists the sales")
+        node = RPCMOD.NodeRPC(url=env.get("LEVO_RECEIVER_RPC_URL"),
+                              user=env.get("LEVO_RECEIVER_RPC_USER"),
+                              password=env.get("LEVO_RECEIVER_RPC_PASSWORD"),
+                              cookie=env.get("LEVO_RECEIVER_RPC_COOKIE"))
+        hrp = env.get("LEVO_RECEIVER_HRP", "tb")
+        slugs = [s.strip() for s in env.get("LEVO_RECEIVER_SLUGS", "").split(",") if s.strip()]
+        fee = (env.get("LEVO_RECEIVER_FEE_ATOMS") or "").strip()
+        max_bond = (env.get("LEVO_RECEIVER_MAX_BOND_ATOMS") or "").strip()
+        bond_asset = (env.get("LEVO_RECEIVER_BOND_ASSET") or "").strip() or None
+        arca = Arca(env["LEVO_RECEIVER_ARCA"]) if env.get("LEVO_RECEIVER_ARCA") else None
+        rcv = Receiver(secret, Cln(ln_cmd), node,
+                       _levod_sales(levo_url),
+                       env.get("LEVO_RECEIVER_STATE", "receiver-state.json"), slugs,
+                       int(env.get("LEVO_RECEIVER_INVOICE_EXPIRY", "600")),
+                       int(fee) if fee else None, arca=arca,
+                       vest_days=int(env.get("LEVO_RECEIVER_VEST_DAYS", "30")),
+                       max_bond_atoms=int(max_bond) if max_bond else DEFAULT_MAX_BOND_ATOMS,
+                       bond_asset=bond_asset)
+    except (ReceiverError, ValueError, OSError) as e:
+        sys.stderr.write("receiver: %s\n" % e)
+        return BAD_CONFIG_EXIT
 
     def loop():
         while True:

@@ -506,9 +506,10 @@ def cmd_buyers(args):
         return
     print("%-66s %s" % ("account", "purchase"))
     for pu in r["purchases"]:
+        ref = pu.get("txid") or pu.get("distribution_id") or pu.get("payment_hash") or "-"
         print("%-66s %s for %s  %s%s"
               % (pu["account"], U.fmt(int(pu["token_atoms"]), dec, ticker),
-                 U.fmt(int(pu["payment_atoms"]), pay_dec, label), pu["txid"],
+                 U.fmt(int(pu["payment_atoms"]), pay_dec, label), ref,
                  "" if pu.get("verified") else "  (treasury payment not checked on chain)"))
     more = int(r.get("total") or 0) - args.offset - len(r["purchases"])
     if more > 0:
@@ -540,8 +541,9 @@ def cmd_positions(args):
                  U.fmt(int(pos["cap_atoms"]), pay_dec, label),
                  U.fmt(int(pos["allowance_remaining_atoms"]), pay_dec, label)))
         for pu in pos.get("purchases") or []:
+            ref = pu.get("txid") or pu.get("distribution_id") or pu.get("payment_hash") or "-"
             print("  %s  %s for %s%s"
-                  % (pu["txid"], U.fmt(int(pu["token_atoms"]), pos["decimals"], ticker),
+                  % (ref, U.fmt(int(pu["token_atoms"]), pos["decimals"], ticker),
                      U.fmt(int(pu["payment_atoms"]), pay_dec, label),
                      "" if pu.get("verified") else "  (treasury payment not checked on chain)"))
         more = int(pos.get("purchases_total") or 0) - len(pos.get("purchases") or [])

@@ -114,6 +114,7 @@ def build(app, node):
     # it, which is the whole point: the signer view would show nothing here.
     node.delegated[stake_key] = "03" + "ab" * 32
     app.links.link(issuer, stake_key)
+    app.market.local_receivers.add("http://127.0.0.1:9/receiver")
 
     listings = [
         dict(slug="helios-grid", name="Helios Grid", ticker="HLX",
@@ -258,6 +259,7 @@ def main():
             state.unlink()
         os.environ["LEVOD_STATE"] = str(state)
     os.environ.setdefault("LEVOD_SECRET", "levo-demo-secret")
+    os.environ.setdefault("LEVOD_LOCAL_RECEIVERS", "http://127.0.0.1:9/receiver")
 
     import server
 

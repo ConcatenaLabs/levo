@@ -147,7 +147,8 @@ class Lightning:
             return False
 
     def cli(self, i, *args):
-        r = subprocess.run([self.cli_bin, "--network=regtest", "--lightning-dir=" + self.nodes[i][0]]
+        r = subprocess.run([self.cli_bin, "-N", "none", "--network=regtest",
+                            "--lightning-dir=" + self.nodes[i][0]]
                            + list(args), capture_output=True, text=True, timeout=120)
         if r.returncode:
             raise RuntimeError(r.stdout.strip() or r.stderr.strip())
@@ -192,9 +193,10 @@ def run(ok, rig, ln, log):
     rig.mine()
     n("setfeeexchangerates", {"bitcoin": COIN, usd: COIN})
 
-    plat = M.Platform(ST.Store(os.path.join(rig.root, "levo-state.json")), Founder(), None, node,
-                      hrp="ert", payment_asset=usd, payment_label="USD")
     rport = free_port()
+    plat = M.Platform(ST.Store(os.path.join(rig.root, "levo-state.json")), Founder(), None, node,
+                      hrp="ert", payment_asset=usd, payment_label="USD",
+                      local_receivers=("http://127.0.0.1:%d" % rport,))
 
     def sale_of(slug):
         sale = plat.projects[slug].sale

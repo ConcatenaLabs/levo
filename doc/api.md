@@ -309,7 +309,13 @@ delivers it. Levo holds no key and broadcasts nothing.
 
 **`POST /api/projects/<slug>/lightning`** `{token_atoms, token_address |
 token_script_pubkey, buyer_key?}` (session) → `{lot}`. The tier cap is checked
-as for any purchase. When the sale vests, the lot is paid into the buyer's
+as for any purchase: an open or paid Lightning order holds that much of the
+caller's cap headroom until it expires or is refunded, and a delivered order
+is recorded permanently in the sale's allocation ledger. Unpaid open invoices
+are bounded per account and per sale, and active orders are never evicted by
+new ones. A listing's `receiver_url` must use `https://` and resolve to a
+public unicast address unless allowlisted by the operator in
+`LEVOD_LOCAL_RECEIVERS`, and levod follows no redirects from it. When the sale vests, the lot is paid into the buyer's
 wallet as a holding that cannot move before the vesting date, named by
 `buyer_key` (a compressed public key, 66 hex), or by the session's account key
 when it is left out; the address is then optional (it defaults to that key's

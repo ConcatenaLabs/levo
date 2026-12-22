@@ -14,13 +14,21 @@ policy. Keeping that boundary sharp is what lets the documentation say exactly
 which promises survive Levo going away.
 """
 
+import http.client
+import ipaddress
+import json
 import os
+import secrets
+import socket
+import ssl
 import unicodedata
 import re
 import sys
 import threading
 import time
-from urllib.parse import urlparse
+import urllib.error
+import urllib.request
+from urllib.parse import urlparse, urlsplit
 
 import address as ADDR
 import auth as AUTH
@@ -64,12 +72,12 @@ class NotYetSeen(PlatformError):
     """The node has not seen the transaction yet: not a refusal, a wait."""
 
 
-SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$")
-TXID_RE = re.compile(r"^[0-9a-f]{64}$")
-ASSET_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]\Z")
+TXID_RE = re.compile(r"^[0-9a-f]{64}\Z")
+ASSET_RE = re.compile(r"^[0-9a-fA-F]{64}\Z")
 MAX_LINKS = 8
 MAX_INPUTS = 32                  # more than any wallet needs for one purchase
-ADDR_HEX = re.compile(r"^[0-9a-f]{64}$")
+ADDR_HEX = re.compile(r"^[0-9a-f]{64}\Z")
 # How many of a claimed purchase's outputs are looked at when asking whether
 # the node has ever heard of it. A buy pays the treasury, re-rests the
 # remainder, and delivers the buyer's tokens, so anything real is in the first
@@ -99,6 +107,249 @@ DEFAULT_PAYMENT_ASSET = "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58
 # option changes it, so a deployment that runs against a node built otherwise
 # sets this to match.
 DUST_RELAY_UNITS_PER_KVB = int(os.environ.get("LEVOD_DUST_RELAY") or 100)
+
+# Bounds on levod's calls to a project's Lightning receiver.
+RECEIVER_TIMEOUT = 10
+MAX_RECEIVER_ANSWER = 65_536
+WATCHER_RECEIVER_TIMEOUT = 2.0
+WATCHER_SALE_LOT_BUDGET = 3.0
+WATCHER_TOTAL_LOT_BUDGET = 8.0
+RECEIVER_BACKOFF_BASE = 5.0
+RECEIVER_BACKOFF_MAX = 600.0
+UNREACHABLE_UNPAID_GRACE = 1800
+
+# Special-purpose IPv4 and IPv6 blocks a remote receiver address may never
+# resolve to unless explicitly allowlisted by the operator in
+# LEVOD_LOCAL_RECEIVERS.
+_BLOCKED_NETWORKS = tuple(ipaddress.ip_network(n) for n in (
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.0.0.0/24",
+    "192.0.2.0/24",
+    "192.88.99.0/24",
+    "192.168.0.0/16",
+    "198.18.0.0/15",
+    "198.51.100.0/24",
+    "203.0.113.0/24",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+    "::/128",
+    "::1/128",
+    "::/96",
+    "64:ff9b::/96",
+    "64:ff9b:1::/48",
+    "100::/64",
+    "2001::/32",
+    "2001:2::/48",
+    "2001:10::/28",
+    "2001:20::/28",
+    "2001:db8::/32",
+    "2002::/16",
+    "fc00::/7",
+    "fe80::/10",
+    "fec0::/10",
+    "ff00::/8",
+))
+
+
+def _is_public_ip(raw_ip):
+    """Whether `raw_ip` is a global unicast address safe for levod to dial."""
+    text = str(raw_ip or "").strip()
+    if "%" in text:
+        return False
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    if getattr(addr, "ipv4_mapped", None) is not None:
+        addr = addr.ipv4_mapped
+    if (not addr.is_global or addr.is_private or addr.is_loopback
+            or addr.is_link_local or addr.is_multicast
+            or addr.is_reserved or addr.is_unspecified):
+        return False
+    return not any(addr in net for net in _BLOCKED_NETWORKS)
+
+
+def parse_local_receivers(raw):
+    """Normalise an operator allowlist of local/co-hosted receiver URLs."""
+    if not raw:
+        return set()
+    if isinstance(raw, str):
+        items = [u for u in re.split(r"[,\s]+", raw.strip()) if u]
+    else:
+        items = [str(u).strip() for u in raw if str(u).strip()]
+    return {LN._check_receiver_url_syntax(u) for u in items}
+
+
+def _connect_pinned(targets, deadline, opened_socks, sock_lock):
+    last_err = None
+    for af, socktype, proto, sockaddr in targets:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise socket.timeout("timed out")
+        sock = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            with sock_lock:
+                opened_socks.append(sock)
+            sock.settimeout(rem)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as e:
+            last_err = e
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    raise last_err or OSError("could not connect to the receiver")
+
+
+def _read_bounded(stream, limit, deadline):
+    """Read at most `limit` bytes from `stream` against one wall-clock
+    `deadline`, so a peer dripping one byte per read cannot stretch a per-read
+    socket timeout across thousands of reads."""
+    chunks = []
+    total = 0
+    while total < limit:
+        if time.monotonic() >= deadline:
+            raise socket.timeout("timed out")
+        want = min(8192, limit - total)
+        piece = stream.read(want)
+        if not piece:
+            break
+        chunks.append(piece)
+        total += len(piece)
+    if time.monotonic() >= deadline and total < limit:
+        raise socket.timeout("timed out")
+    return b"".join(chunks)
+
+
+def _abort_sockets(opened_socks, sock_lock):
+    with sock_lock:
+        socks = list(opened_socks)
+    for s in socks:
+        try:
+            s.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            s.close()
+        except OSError:
+            pass
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host, expected_host, expected_port, targets, deadline,
+                 opened_socks, sock_lock, **kw):
+        super().__init__(host, **kw)
+        self._expected = (expected_host, expected_port)
+        self._targets = targets
+        self._deadline = deadline
+        self._opened_socks = opened_socks
+        self._sock_lock = sock_lock
+
+    def connect(self):
+        if ((self.host or "").lower().strip("[]"), int(self.port)) != self._expected:
+            raise PlatformError("the project's receiver redirected to another host, which Levo refuses")
+        self.sock = _connect_pinned(self._targets, self._deadline,
+                                    self._opened_socks, self._sock_lock)
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host, expected_host, expected_port, targets, deadline,
+                 opened_socks, sock_lock, tls_context=None, **kw):
+        ctx = tls_context or ssl.create_default_context()
+        kw["context"] = ctx
+        super().__init__(host, **kw)
+        self._expected = (expected_host, expected_port)
+        self._targets = targets
+        self._deadline = deadline
+        self._opened_socks = opened_socks
+        self._sock_lock = sock_lock
+        self._tls_context = ctx
+
+    def connect(self):
+        if ((self.host or "").lower().strip("[]"), int(self.port)) != self._expected:
+            raise PlatformError("the project's receiver redirected to another host, which Levo refuses")
+        raw = _connect_pinned(self._targets, self._deadline,
+                              self._opened_socks, self._sock_lock)
+        rem = self._deadline - time.monotonic()
+        if rem <= 0:
+            try:
+                raw.close()
+            except OSError:
+                pass
+            raise socket.timeout("timed out")
+        raw.settimeout(rem)
+        server_host = (self.host or "").strip("[]")
+        try:
+            wrapped = self._tls_context.wrap_socket(raw, server_hostname=server_host)
+            with self._sock_lock:
+                self._opened_socks.append(wrapped)
+            self.sock = wrapped
+        except Exception:
+            try:
+                raw.close()
+            except OSError:
+                pass
+            raise
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, expected_host, expected_port, targets, deadline,
+                 opened_socks, sock_lock):
+        super().__init__()
+        self._expected_host = expected_host
+        self._expected_port = expected_port
+        self._targets = targets
+        self._deadline = deadline
+        self._opened_socks = opened_socks
+        self._sock_lock = sock_lock
+
+    def http_open(self, req):
+        return self.do_open(
+            lambda host, **kw: _PinnedHTTPConnection(
+                host, self._expected_host, self._expected_port, self._targets,
+                self._deadline, self._opened_socks, self._sock_lock, **kw),
+            req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, expected_host, expected_port, targets, deadline,
+                 opened_socks, sock_lock, context=None):
+        ctx = context or ssl.create_default_context()
+        super().__init__(context=ctx)
+        self._expected_host = expected_host
+        self._expected_port = expected_port
+        self._targets = targets
+        self._deadline = deadline
+        self._opened_socks = opened_socks
+        self._sock_lock = sock_lock
+        self._ctx = ctx
+
+    def https_open(self, req):
+        return self.do_open(
+            lambda host, **kw: _PinnedHTTPSConnection(
+                host, self._expected_host, self._expected_port, self._targets,
+                self._deadline, self._opened_socks, self._sock_lock,
+                tls_context=self._ctx, **kw),
+            req)
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+        raise PlatformError("the project's receiver redirected the request (HTTP %d), "
+                            "which Levo does not follow" % code)
 
 
 def _funding_or_none(value, slug):
@@ -461,7 +712,12 @@ class Platform:
     def __init__(self, store, stake_reader, rails=None, rpc=None, hrp="tb",
                  payment_asset=None, payment_label=None, stake_label="SEQ",
                  on_stale=None, operators=(), payment_decimals=8,
-                 registry_url=None, leaf_operator=None):
+                 registry_url=None, leaf_operator=None, local_receivers=(),
+                 resolver=None, receiver_timeout=RECEIVER_TIMEOUT,
+                 ssl_context=None, unpaid_grace_seconds=UNREACHABLE_UNPAID_GRACE,
+                 watcher_receiver_timeout=WATCHER_RECEIVER_TIMEOUT,
+                 watcher_sale_lot_budget=WATCHER_SALE_LOT_BUDGET,
+                 watcher_total_lot_budget=WATCHER_TOTAL_LOT_BUDGET):
         self.store = store
         self.stake = stake_reader
         self.rails = rails
@@ -491,6 +747,19 @@ class Platform:
         # leaves (leaves.py), when this Levo follows one: its answers say which
         # buyer took which share of a round, which the chain cannot.
         self.leaf_operator = leaf_operator
+        # Specific local receiver URLs this deployment explicitly permits over
+        # http or on non-public addresses (LEVOD_LOCAL_RECEIVERS). Empty by
+        # default, so remote receivers must use https on public unicast IPs.
+        self.local_receivers = parse_local_receivers(local_receivers)
+        self._resolver = resolver or socket.getaddrinfo
+        self.receiver_timeout = float(receiver_timeout)
+        self._ssl_context = ssl_context
+        self.unpaid_grace_seconds = int(unpaid_grace_seconds)
+        self.watcher_receiver_timeout = float(watcher_receiver_timeout)
+        self.watcher_sale_lot_budget = float(watcher_sale_lot_budget)
+        self.watcher_total_lot_budget = float(watcher_total_lot_budget)
+        self._receiver_backoff = {}          # slug -> (failures, next_retry_monotonic)
+        self._lot_poll_cursor = 0
         # Called when a purchase or lock changes what the chain holds, so the
         # watcher can look now rather than at its next interval.
         self.on_stale = on_stale or (lambda: None)
@@ -706,7 +975,9 @@ class Platform:
                     d["sale"]["funding"] = dict(p.sale.funding) if p.sale.funding else None
                     d["sale"]["reclaim_txids"] = list(p.sale.reclaim_txids)
                     if getattr(p.sale, "lots", None):
-                        d["sale"]["lots"] = [dict(x) for x in p.sale.lots]
+                        lots = [dict(x) for x in p.sale.lots if not x.get("pending")]
+                        if lots:
+                            d["sale"]["lots"] = lots
                     if p.sale.capped:
                         d["sale"]["capped_bought"] = [int(b) for b in p.sale.cov.bought]
                     d["sale"]["created_at"] = p.sale.created_at
@@ -753,9 +1024,12 @@ class Platform:
 
     def list_project(self, account, meta, terms_json):
         """Create a listing. Only a tier that may list can do this."""
-        # The registry is another process over HTTP, so it is asked BEFORE the
-        # lock is taken: a registry that hangs would otherwise stall every
-        # board read, purchase and poll for as long as it hung.
+        # The registry and DNS checks run BEFORE the lock is taken: waiting on
+        # network resolution would otherwise stall every board read, purchase
+        # and poll for as long as it hung.
+        ln_cfg = (terms_json or {}).get("lightning") if isinstance(terms_json, dict) else None
+        if isinstance(ln_cfg, dict) and ln_cfg.get("receiver_url"):
+            self._resolve_receiver_bounded(ln_cfg.get("receiver_url"))
         answer = REG.look_up(self.registry_url,
                              str((terms_json or {}).get("token_asset") or "").lower()
                              if isinstance(terms_json, dict) else "")
@@ -871,6 +1145,7 @@ class Platform:
         # below 500000000 it is a HEIGHT and above it a unix time, and both need
         # checking against the right clock.
         if terms.lightning is not None:
+            self._check_receiver_scheme(terms.lightning.receiver_url)
             try:
                 LN.check_vest_horizon(terms.lightning.vest_locktime, time.time())
             except ValueError as e:
@@ -1236,30 +1511,312 @@ class Platform:
 
     # --- Lightning sales (lnsale.py) ----------------------------------------
 
-    def _receiver(self, ln, path, body=None):
-        """Ask the project's receiver. Its answers are checked, never trusted:
-        an invoice must price the lot at the published BTC price, and the
-        signature it returns is over the transaction Levo built."""
-        import json as _json
-        import urllib.request
-        import urllib.error
-        url = ln.receiver_url + path
-        data = None if body is None else _json.dumps(body).encode()
+    def _check_receiver_scheme(self, receiver_url):
+        try:
+            base = LN._check_receiver_url_syntax(receiver_url)
+        except ValueError as e:
+            raise PlatformError(str(e))
+        allow_local = base in self.local_receivers
+        p = urlsplit(base)
+        if "%" in (p.hostname or ""):
+            raise PlatformError("the receiver's address cannot include an interface zone")
+        if not allow_local and p.scheme != "https":
+            raise PlatformError("the receiver's address must use https (unless this Levo "
+                                "explicitly allowlists that local receiver in LEVOD_LOCAL_RECEIVERS)")
+        return base, p, allow_local
+
+    def _resolve_receiver(self, receiver_url):
+        """Validate `receiver_url` and resolve its DNS once to pinned socket
+        addresses, refusing loopback, private, link-local, ULA, CGNAT,
+        translated and metadata IPs unless allowlisted in `local_receivers`."""
+        base, p, allow_local = self._check_receiver_scheme(receiver_url)
+        host = p.hostname
+        port = p.port or (443 if p.scheme == "https" else 80)
+        try:
+            infos = self._resolver(host, port, 0, socket.SOCK_STREAM)
+        except (socket.gaierror, OSError):
+            raise PlatformError("the receiver's address %r could not be resolved" % host)
+        targets = [info[:3] + (info[4],) for info in (infos or ())
+                   if info[0] in (socket.AF_INET, socket.AF_INET6)]
+        if not targets:
+            raise PlatformError("the receiver's address %r did not resolve to an IP address" % host)
+        if not allow_local:
+            for _, _, _, sockaddr in targets:
+                if not _is_public_ip(sockaddr[0]):
+                    raise PlatformError("the receiver's address %r resolves to a non-public IP "
+                                        "address, which Levo refuses to contact" % host)
+        return base, p, port, targets
+
+    def _resolve_receiver_bounded(self, receiver_url, timeout=None):
+        budget = float(self.receiver_timeout if timeout is None else timeout)
+        box = {}
+
+        def run():
+            try:
+                box["ok"] = self._resolve_receiver(receiver_url)
+            except BaseException as e:
+                box["err"] = e
+
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        th.join(max(0.05, budget))
+        if th.is_alive():
+            raise PlatformError("the receiver's address took longer than %.1fs to resolve" % budget)
+        if "err" in box:
+            if isinstance(box["err"], PlatformError):
+                raise box["err"]
+            raise PlatformError(str(box["err"]))
+        return box["ok"]
+
+    def _receiver_once(self, ln, path, body, deadline, opened_socks, sock_lock):
+        base, p, port, targets = self._resolve_receiver(ln.receiver_url)
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise socket.timeout("timed out")
+        url = base + path
+        data = None if body is None else json.dumps(body).encode()
         req = urllib.request.Request(url, data=data, method="POST" if body is not None else "GET",
                                      headers={"Content-Type": "application/json"})
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _PinnedHTTPHandler((p.hostname or "").lower(), port, targets, deadline,
+                               opened_socks, sock_lock),
+            _PinnedHTTPSHandler((p.hostname or "").lower(), port, targets, deadline,
+                                opened_socks, sock_lock, context=self._ssl_context),
+            _NoRedirect,
+        )
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
-                return _json.loads(r.read())
+            with opener.open(req, timeout=rem) as r:
+                raw = _read_bounded(r, MAX_RECEIVER_ANSWER + 1, deadline)
+        except PlatformError:
+            raise
         except urllib.error.HTTPError as e:
+            err_raw = None
             try:
-                why = _json.loads(e.read()).get("error")
+                err_raw = _read_bounded(e, MAX_RECEIVER_ANSWER + 1, deadline)
             except Exception:
-                why = "status %d" % e.code
-            raise PlatformError("the project's receiver refused: %s" % why)
+                err_raw = None
+            finally:
+                try:
+                    e.close()
+                except Exception:
+                    pass
+            if time.monotonic() >= deadline:
+                raise PlatformError("the project's receiver cannot be reached right now "
+                                    "(timed out), so this sale cannot be paid over Lightning at "
+                                    "the moment; pay in the sale's asset instead, or try again "
+                                    "shortly")
+            why = None
+            if err_raw is not None and len(err_raw) <= MAX_RECEIVER_ANSWER:
+                try:
+                    parsed_err = json.loads(err_raw.decode("utf-8"))
+                    if isinstance(parsed_err, dict) and parsed_err.get("error"):
+                        why = _printable(str(parsed_err.get("error")), "receiver error",
+                                         strict=False).strip()[:200]
+                except Exception:
+                    why = None
+            raise PlatformError("the project's receiver refused: %s" % (why or ("status %d" % e.code)))
+        except urllib.error.URLError as e:
+            if isinstance(getattr(e, "reason", None), PlatformError):
+                raise e.reason
+            raise PlatformError("the project's receiver cannot be reached right now (%s), so "
+                                "this sale cannot be paid over Lightning at the moment; pay in "
+                                "the sale's asset instead, or try again shortly" % e)
         except Exception as e:
             raise PlatformError("the project's receiver cannot be reached right now (%s), so "
                                 "this sale cannot be paid over Lightning at the moment; pay in "
                                 "the sale's asset instead, or try again shortly" % e)
+        if len(raw) > MAX_RECEIVER_ANSWER:
+            raise PlatformError("the project's receiver sent an answer larger than %d bytes"
+                                % MAX_RECEIVER_ANSWER)
+        try:
+            ans = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise PlatformError("the project's receiver did not answer with valid JSON")
+        if not isinstance(ans, dict):
+            raise PlatformError("the project's receiver did not answer with a JSON object")
+        return ans
+
+    def _receiver(self, ln, path, body=None, timeout=None):
+        """Ask the project's receiver over a redirect-free, IP-pinned,
+        size-bounded request enforced against one total wall-clock deadline."""
+        if not str(path).startswith("/") or ".." in str(path) or "?" in str(path) or "#" in str(path):
+            raise PlatformError("invalid receiver path")
+        budget = max(0.05, float(self.receiver_timeout if timeout is None else timeout))
+        deadline = time.monotonic() + budget
+        opened_socks = []
+        sock_lock = threading.Lock()
+        box = {}
+
+        def run():
+            try:
+                box["ans"] = self._receiver_once(ln, path, body, deadline, opened_socks, sock_lock)
+            except BaseException as e:
+                box["err"] = e
+
+        th = threading.Thread(target=run, daemon=True)
+        th.start()
+        th.join(budget)
+        if th.is_alive():
+            _abort_sockets(opened_socks, sock_lock)
+            raise PlatformError("the project's receiver cannot be reached right now "
+                                "(timed out after %.1fs), so this sale cannot be paid over "
+                                "Lightning at the moment; pay in the sale's asset instead, "
+                                "or try again shortly" % budget)
+        _abort_sockets(opened_socks, sock_lock)
+        if "err" in box:
+            if isinstance(box["err"], PlatformError):
+                raise box["err"]
+            raise PlatformError("the project's receiver cannot be reached right now (%s), so "
+                                "this sale cannot be paid over Lightning at the moment; pay in "
+                                "the sale's asset instead, or try again shortly" % box["err"])
+        return box["ans"]
+
+    def _note_receiver_ok(self, slug):
+        with self.lock:
+            self._receiver_backoff.pop(slug, None)
+
+    def _note_receiver_failure(self, slug):
+        with self.lock:
+            prev = self._receiver_backoff.get(slug)
+            failures = (prev[0] if prev else 0) + 1
+            delay = min(RECEIVER_BACKOFF_MAX, RECEIVER_BACKOFF_BASE * (2 ** (failures - 1)))
+            self._receiver_backoff[slug] = (failures, time.monotonic() + delay)
+
+    def _receiver_backed_off(self, slug):
+        with self.lock:
+            entry = self._receiver_backoff.get(slug)
+        return bool(entry and time.monotonic() < entry[1])
+
+    def _expire_stale_unpaid_lot(self, sale, lot, now=None):
+        """Fallback expiry for an unpaid invoice whose receiver remains
+        unreachable past the invoice's expiry plus `unpaid_grace_seconds`.
+        Marks `stale_unconfirmed=True` so a later poll or status query that
+        discovers `paid` or `delivered` still transitions and records it."""
+        now = time.time() if now is None else now
+        with self.lock:
+            if sale._lot_state(lot) != S.LOT_AWAITING:
+                return False
+            exp = lot.get("expires_at")
+            if not exp or now <= int(exp) + self.unpaid_grace_seconds:
+                return False
+            return sale.update_lot(lot, S.LOT_EXPIRED, {"stale_unconfirmed": True})
+
+    def _sync_lot_from_receiver(self, sale, lot, timeout=None):
+        """Poll the receiver for one order and apply any state change under the
+        platform lock. Unrecognised state strings fail closed by keeping the
+        order active so cap headroom is never dropped."""
+        rs = self._receiver(sale.terms.lightning, "/invoice/" + lot["payment_hash"],
+                            timeout=timeout)
+        self._note_receiver_ok(sale.project_id)
+        raw_state = str(rs.get("state") or "").strip().lower()
+        mapped = self.LIGHTNING_STATES.get(raw_state)
+        if mapped is None:
+            with self.lock:
+                cur = sale._lot_state(lot)
+            if (rs.get("held") or rs.get("reserve_txid") or rs.get("claim_txid")
+                    or rs.get("stock_txid") or rs.get("distribution_id") or cur == S.LOT_PAID):
+                state = S.LOT_PAID
+            elif cur == S.LOT_DELIVERED:
+                state = S.LOT_DELIVERED
+            elif cur in S.LOT_VOID and not lot.get("stale_unconfirmed"):
+                state = cur
+            else:
+                state = S.LOT_AWAITING
+        else:
+            state = mapped
+        if state == S.LOT_AWAITING and rs.get("held"):
+            state = S.LOT_PAID
+        if (state == S.LOT_AWAITING and not rs.get("held")
+                and lot.get("expires_at") and time.time() > int(lot["expires_at"]) + 60):
+            state = S.LOT_EXPIRED
+        fields = {k: rs.get(k) for k in ("reserve_txid", "bond_vout", "claim_txid",
+                                         "rerest_txid", "stock_txid", "distribution_id")
+                  if rs.get(k) is not None}
+        with self.lock:
+            changed = sale.update_lot(lot, state, fields, confirmed_by_receiver=True)
+        return state, changed
+
+    def refresh_sale_lots(self, slug, only_past_expiry=False, background=False, deadline=None):
+        """Refresh non-terminal (and stale-unconfirmed) Lightning orders against
+        the project's receiver without holding the platform lock across network
+        calls, honouring per-sale time budgets and exponential backoff."""
+        p = self._project(slug)
+        sale = p.sale
+        if sale is None or sale.terms.lightning is None:
+            return False
+        now = time.time()
+        with self.lock:
+            candidates = [lot for lot in getattr(sale, "lots", [])
+                          if not lot.get("pending")
+                          and TXID_RE.fullmatch(str(lot.get("payment_hash") or ""))
+                          and (sale._lot_state(lot) not in S.LOT_TERMINAL
+                               or (not only_past_expiry and lot.get("stale_unconfirmed")))
+                          and (not only_past_expiry
+                               or (sale._lot_state(lot) == S.LOT_AWAITING
+                                   and lot.get("expires_at")
+                                   and now > int(lot["expires_at"])))]
+        if not candidates:
+            return False
+        any_changed = False
+        if background and self._receiver_backed_off(slug):
+            for lot in candidates:
+                any_changed = self._expire_stale_unpaid_lot(sale, lot, now=now) or any_changed
+            if any_changed:
+                self.save()
+            return any_changed
+
+        sale_deadline = None
+        if background:
+            sale_deadline = time.monotonic() + self.watcher_sale_lot_budget
+            if deadline is not None:
+                sale_deadline = min(sale_deadline, deadline)
+
+        failed = False
+        for lot in candidates:
+            if failed:
+                any_changed = self._expire_stale_unpaid_lot(sale, lot) or any_changed
+                continue
+            req_timeout = self.receiver_timeout
+            if background:
+                rem = sale_deadline - time.monotonic()
+                if rem <= 0.02:
+                    break
+                req_timeout = min(self.receiver_timeout, self.watcher_receiver_timeout, rem)
+            try:
+                _, changed = self._sync_lot_from_receiver(sale, lot, timeout=req_timeout)
+                any_changed = any_changed or changed
+            except PlatformError:
+                failed = True
+                if background:
+                    self._note_receiver_failure(slug)
+                any_changed = self._expire_stale_unpaid_lot(sale, lot) or any_changed
+        if any_changed:
+            self.save()
+        return any_changed
+
+    def refresh_watcher_lots(self, slugs, log=None):
+        """Poll active Lightning orders across `slugs` within a strict total
+        wall-clock budget (`watcher_total_lot_budget`), rotating the starting
+        sale each poll so one slow receiver never starves the rest."""
+        if not slugs:
+            return False
+        n = len(slugs)
+        with self.lock:
+            start = self._lot_poll_cursor % n
+            self._lot_poll_cursor = (start + 1) % n
+        ordered = list(slugs[start:]) + list(slugs[:start])
+        deadline = time.monotonic() + self.watcher_total_lot_budget
+        dirty = False
+        for slug in ordered:
+            if time.monotonic() >= deadline:
+                break
+            try:
+                dirty = self.refresh_sale_lots(slug, background=True, deadline=deadline) or dirty
+            except Exception as e:
+                if log is not None:
+                    log("watcher: %s lots: %s" % (slug, e))
+        return dirty
 
     def lightning_reserve(self, account, slug, body):
         """Order a lot for BTC over Lightning: an invoice from the project's
@@ -1273,10 +1830,12 @@ class Platform:
         if not isinstance(body, dict):
             raise PlatformError("the request must be an object")
         ln = sale.terms.lightning
+        # Refresh unpaid orders whose invoice expiry has passed so expired
+        # invoices release their headroom and paid ones stay counted.
+        self.refresh_sale_lots(slug, only_past_expiry=True)
         standing = self.stake.standing(account)
         tier = self.tier_for(sale, self.stake.policy.for_stake(standing["stake_atoms"]))
-        plan = sale.plan_buy(account, tier, token_atoms=body.get("token_atoms"),
-                             height=self.height(strict=sale.close_is_height()))
+        height = self.height(strict=sale.close_is_height())
         # A wallet's receive code (`bitcoin:<address>?…`) names the address
         # the tokens go to; the rest of it is for other payments.
         code = str(body.get("token_address") or "")
@@ -1301,26 +1860,59 @@ class Platform:
             if not (body.get("token_address") or body.get("token_script_pubkey")):
                 body = dict(body, token_script_pubkey="0014" + AUTH.hash160(bytes.fromhex(buyer_key)).hex())
         buyer_spk = self._spk(body, "token_script_pubkey", "token_address", "where your tokens go")
-        dest = sale.cov.destination(buyer_spk)
+        # Reserve the buyer's cap headroom and unpaid-order slot under the lock
+        # BEFORE calling out over HTTP, so parallel requests cannot race past
+        # the tier cap or the per-buyer unpaid limit.
+        pending_id = secrets.token_hex(16)
+        with self.lock:
+            plan = sale.plan_buy(account, tier, token_atoms=body.get("token_atoms"),
+                                 height=height)
+            try:
+                sale.check_lot_capacity(account)
+            except S.SaleError as e:
+                raise PlatformError(str(e))
+            dest = sale.cov.destination(buyer_spk)
+            placeholder = {"pending": True, "pending_id": pending_id,
+                           "payment_hash": "pending:" + pending_id,
+                           "account": account, "token_atoms": plan.token_atoms,
+                           "payment_atoms": plan.payment_atoms,
+                           "state": S.LOT_AWAITING, "created_at": int(time.time())}
+            sale.add_lot(placeholder)
         req = {"slug": slug, "token_atoms": plan.token_atoms, "dest_spk": dest.hex(),
                "refund_spk": buyer_spk}
         if buyer_key:
             req["buyer_key"] = buyer_key
-        inv = self._receiver(ln, "/invoice", req)
-        sats = ln.sats_for(plan.token_atoms)
-        if int(inv.get("amount_msat") or 0) != sats * 1000:
-            raise PlatformError("the receiver's invoice is not for the published BTC price "
-                                "(%s msat asked, %d expected); do not pay it"
-                                % (inv.get("amount_msat"), sats * 1000))
-        h = str(inv.get("payment_hash") or "").lower()
-        lot = {"payment_hash": h, "account": account, "token_atoms": plan.token_atoms,
-               "sats": sats, "bolt11": inv.get("bolt11"), "expires_at": inv.get("expires_at"),
-               "dest_spk": dest.hex(), "refund_spk": buyer_spk, "created_at": int(time.time())}
-        if buyer_key:
-            lot["buyer_key"] = buyer_key
-        with self.lock:
-            sale.lots = (getattr(sale, "lots", []) + [lot])[-S.MAX_BUILDS:]
-            self.save()
+        lot = None
+        try:
+            inv = self._receiver(ln, "/invoice", req)
+            sats = ln.sats_for(plan.token_atoms)
+            if int(inv.get("amount_msat") or 0) != sats * 1000:
+                raise PlatformError("the receiver's invoice is not for the published BTC price "
+                                    "(%s msat asked, %d expected); do not pay it"
+                                    % (inv.get("amount_msat"), sats * 1000))
+            raw_hash = inv.get("payment_hash")
+            h = raw_hash.lower() if isinstance(raw_hash, str) else ""
+            if not TXID_RE.fullmatch(h):
+                raise PlatformError("the receiver's invoice did not carry a 64-hex payment hash")
+            now = int(time.time())
+            lot = {"payment_hash": h, "account": account, "token_atoms": plan.token_atoms,
+                   "payment_atoms": plan.payment_atoms, "state": S.LOT_AWAITING,
+                   "sats": sats, "bolt11": inv.get("bolt11"),
+                   "expires_at": int(inv.get("expires_at") or (now + 600)),
+                   "dest_spk": dest.hex(), "refund_spk": buyer_spk, "created_at": now}
+            if buyer_key:
+                lot["buyer_key"] = buyer_key
+            with self.lock:
+                sale.drop_pending_lot(pending_id)
+                if any(x.get("payment_hash") == h for x in sale.lots):
+                    lot = None
+                    raise PlatformError("the receiver reused a payment hash already recorded on this sale")
+                sale.add_lot(lot)
+        finally:
+            if lot is None:
+                with self.lock:
+                    sale.drop_pending_lot(pending_id)
+        self.save()
         return {"lot": self._lot_json(sale, lot),
                 "next": "pay the invoice from any Lightning wallet; the tokens are delivered "
                         + ("to your wallet, where they cannot move before the vesting date"
@@ -1340,33 +1932,26 @@ class Platform:
     def _find_lot(self, slug, payment_hash):
         p = self._project(slug)
         sale = p.sale
+        want = str(payment_hash or "").lower()
         for lot in getattr(sale, "lots", []) if sale else []:
-            if lot["payment_hash"] == str(payment_hash).lower():
+            if not lot.get("pending") and lot["payment_hash"] == want:
                 return sale, lot
         raise PlatformError("no such order on this sale")
 
     # The receiver's states, in the words a buyer reads.
-    LIGHTNING_STATES = {"issued": "awaiting_payment", "reserved": "paid", "stocking": "paid",
-                        "boarding": "paid", "distributing": "paid", "delivered": "delivered",
-                        "returned": "returned", "expired": "expired", "cancelled": "refunded"}
+    LIGHTNING_STATES = {"issued": "awaiting_payment", "reserved": "paid", "claiming": "paid",
+                        "stocking": "paid", "boarding": "paid", "distributing": "paid",
+                        "delivered": "delivered", "returned": "returned",
+                        "expired": "expired", "cancelled": "refunded"}
 
     def lightning_status(self, slug, payment_hash):
         """Where an order stands: awaiting_payment, paid (held, being locked and
         delivered), delivered, refunded (the payment went back), returned (the
         lot went back to the sale), or expired."""
         sale, lot = self._find_lot(slug, payment_hash)
-        rs = self._receiver(sale.terms.lightning, "/invoice/" + lot["payment_hash"])
-        state = self.LIGHTNING_STATES.get(rs.get("state"), rs.get("state") or "unknown")
-        if state == "awaiting_payment" and rs.get("held"):
-            state = "paid"
-        changed = False
-        for k in ("reserve_txid", "bond_vout", "claim_txid", "rerest_txid", "distribution_id"):
-            if rs.get(k) is not None and lot.get(k) != rs[k]:
-                lot[k] = rs[k]
-                changed = True
+        state, changed = self._sync_lot_from_receiver(sale, lot)
         if changed:
-            with self.lock:
-                self.save()
+            self.save()
         out = self._lot_json(sale, lot)
         out["state"] = state
         return out
