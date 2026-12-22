@@ -96,9 +96,9 @@ A Lightning sale is an ordinary listing whose terms add `lightning`:
 | Field | Meaning |
 |---|---|
 | `receiver_xonly` | The receiver's key, in the address. `bin/levo keygen` makes a pair. |
-| `receiver_url` | Where the receiver answers. Levo asks it for invoices and signatures. |
+| `receiver_url` | Where the receiver answers (`https://` on a public address unless allowlisted in `LEVOD_LOCAL_RECEIVERS`; redirects are not followed). Levo asks it for invoices and order status. |
 | `btc_num`, `btc_den` | The BTC price: satoshis per token atom, rounded up per lot. |
-| `bond_asset`, `bond_atoms` | The fee pot each lock carries, in an asset nodes take fees in. The receiver funds it; what the delivery's fee leaves goes to the buyer, so keep it just above the allowance. |
+| `bond_asset`, `bond_atoms` | The fee pot each lock carries, in an asset nodes take fees in. The receiver funds it up to its own `LEVO_RECEIVER_MAX_BOND_ATOMS` cap; what the delivery's fee leaves goes to the buyer, so keep it just above the allowance. |
 | `fee_allowance` | The most the pot may pay as the delivery's fee. |
 | `timeout_seconds` | How long a locked lot waits for its delivery before it may go back to the sale (default six hours). |
 | `vest_locktime` | Optional, a unix time at most 27 days ahead: the tokens cannot move before it (see [A sale that vests](#a-sale-that-vests)). |
@@ -117,8 +117,12 @@ delivers it, settles, and re-rests any lock whose payment went away. Its own
 coins, which pay the locks' fees and fund the pots, rest at its key's taproot
 output, which `GET /health` names; keep a few there in the bond asset.
 `contrib/levo-receiver.service` runs it; `contrib/levo-receiver.env.example`
-lists its settings. Its invoices expire long before a lock does, and it refuses
-a sale whose timeout leaves less than half an hour between the two.
+lists its settings. `LEVO_RECEIVER_SLUGS` is required -- the receiver refuses
+to start without an explicit list of sales it serves, and refuses any sale
+whose `bond_atoms` exceeds `LEVO_RECEIVER_MAX_BOND_ATOMS` (100000 atoms by
+default). Its invoices expire long before a lock does, it refuses a sale whose
+timeout leaves less than half an hour between the two, and it requires a safe
+remaining incoming HTLC CLTV block margin before locking or releasing tokens.
 
 ## The scripts
 

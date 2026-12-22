@@ -1575,6 +1575,17 @@ def run(d):
     ok.eq(code, 200, "an empty list is an answer about nothing")
     ok.eq(r.get("outputs"), [], "and says so")
 
+    # --- a Lightning listing refuses plain HTTP or loopback receivers --------
+    ln_bad = dict(terms, min_lot=terms["min_lot"] + 23,
+                  lightning={"receiver_xonly": R_XONLY if "R_XONLY" in locals() else terms["reclaim_xonly"],
+                             "receiver_url": "http://127.0.0.1:8098",
+                             "btc_num": 1, "btc_den": 1000, "bond_asset": USDX,
+                             "bond_atoms": 20_000, "fee_allowance": 10_000})
+    code, r = req("POST", "/api/projects",
+                  {"project": dict(meta, slug="bad-ln-url"), "terms": ln_bad}, token=issuer_tok)
+    ok.eq(code, 400, "a Lightning listing pointing at an unallowlisted local http receiver is refused")
+    ok.ok("https" in r.get("error", ""), "saying that https is required", r.get("error"))
+
     # --- every refusal carries a documented code ---------------------------
     #
     # doc/api.md: a refusal is {code, error}, code from a fixed list a client

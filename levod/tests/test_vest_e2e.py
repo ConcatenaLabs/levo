@@ -99,10 +99,11 @@ def run(ok, op, arca, ln, log, root):
     def median():
         return int(node.call("getblockchaininfo")["mediantime"])
 
-    plat = M.Platform(ST.Store(os.path.join(root, "levo-state.json")), Founder(), None, node,
-                      hrp="ert", payment_asset=x, payment_label="X")
-    project_arca = Wallet(arca, root, "project", state)
     rport = free_port()
+    plat = M.Platform(ST.Store(os.path.join(root, "levo-state.json")), Founder(), None, node,
+                      hrp="ert", payment_asset=x, payment_label="X",
+                      local_receivers=("http://127.0.0.1:%d" % rport,))
+    project_arca = Wallet(arca, root, "project", state)
 
     def sale_of(slug):
         sale = plat.projects[slug].sale

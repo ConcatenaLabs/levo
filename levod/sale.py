@@ -113,6 +113,25 @@ TAKE_VOID = "void"
 # commit past its cap.
 TAKE_HOLDS = (TAKE_PENDING, TAKE_IN_ROUND, TAKE_UNDONE)
 
+# Lightning orders a sale tracks: active paid orders are never evicted, unpaid
+# pending invoices are bounded per buyer and per sale so nobody can flood the
+# list or evict active buyers, and finished orders prune expired/refunded/returned
+# entries before delivered ones.
+MAX_LOTS = 512
+MAX_UNPAID_LOTS = 128
+MAX_UNPAID_LOTS_PER_ACCOUNT = 4
+MAX_DONE_LOTS = 64
+
+LOT_AWAITING = "awaiting_payment"
+LOT_PAID = "paid"
+LOT_DELIVERED = "delivered"
+LOT_RETURNED = "returned"
+LOT_EXPIRED = "expired"
+LOT_REFUNDED = "refunded"
+LOT_HOLDS = (LOT_AWAITING, LOT_PAID)
+LOT_VOID = (LOT_EXPIRED, LOT_REFUNDED, LOT_RETURNED)
+LOT_TERMINAL = (LOT_DELIVERED, LOT_RETURNED, LOT_EXPIRED, LOT_REFUNDED)
+
 
 class CapExceeded(SaleError):
     def __init__(self, msg, allowance_atoms):
@@ -314,14 +333,37 @@ class Sale:
     def allocation_remaining(self, account, tier):
         return self.allowance_for(account, tier)
 
+    def _lot_payment_atoms(self, lot):
+        if lot.get("payment_atoms") is not None:
+            return int(lot["payment_atoms"])
+        return self.terms.cost_for(int(lot["token_atoms"]))
+
+    def _lot_state(self, lot):
+        st = lot.get("state")
+        if st:
+            return st
+        if lot.get("claim_txid") or lot.get("distribution_id"):
+            return LOT_DELIVERED
+        if lot.get("rerest_txid"):
+            return LOT_RETURNED
+        if lot.get("reserve_txid"):
+            return LOT_PAID
+        return LOT_AWAITING
+
     def allowance_for(self, account, tier):
         """Payment atoms this account may still commit to THIS sale: its cap,
-        less what it has committed and what its takes on their way hold."""
+        less what it has committed and what its takes and Lightning orders on
+        their way hold. Unrecognised order states fail closed and keep holding
+        headroom until reaching a known terminal state."""
         if not tier.cap_atoms:
             return 0
         held = sum(int(t["payment_atoms"]) for t in self.takes
                    if t.get("account") == account and t.get("state") in TAKE_HOLDS)
-        return max(0, tier.cap_atoms - self.allocations.get(account, 0) - held)
+        held_lots = sum(self._lot_payment_atoms(lot) for lot in self.lots
+                        if lot.get("account") == account
+                        and not lot.get("counted")
+                        and self._lot_state(lot) not in LOT_TERMINAL)
+        return max(0, tier.cap_atoms - self.allocations.get(account, 0) - held - held_lots)
 
     def plan_buy(self, account, tier, token_atoms=None, payment_atoms=None,
                  height=None, now=None, buyer_key=None):
@@ -549,6 +591,119 @@ class Sale:
             entry["undone"] = True
             self.allocations[t["account"]] = max(0, self.allocations.get(t["account"], 0) - int(t["payment_atoms"]))
 
+    # --- Lightning orders (lnsale.py) -----------------------------------------
+
+    def check_lot_capacity(self, account):
+        """Refuse a new Lightning order when this account or this sale already
+        holds its full share of unpaid or active orders."""
+        self._prune_lots()
+        own_unpaid = sum(1 for x in self.lots
+                         if x.get("account") == account and self._lot_state(x) == LOT_AWAITING)
+        if own_unpaid >= MAX_UNPAID_LOTS_PER_ACCOUNT:
+            raise SaleError("you already have %d unpaid Lightning invoices open on this sale; "
+                            "pay one or let it expire before ordering another"
+                            % MAX_UNPAID_LOTS_PER_ACCOUNT)
+        all_unpaid = sum(1 for x in self.lots if self._lot_state(x) == LOT_AWAITING)
+        if all_unpaid >= MAX_UNPAID_LOTS:
+            raise SaleError("this sale already has %d unpaid Lightning invoices open; "
+                            "try again once one is paid or expires" % MAX_UNPAID_LOTS)
+        all_active = sum(1 for x in self.lots if self._lot_state(x) not in LOT_TERMINAL)
+        if all_active >= MAX_LOTS:
+            raise SaleError("this sale is already following %d active Lightning orders, "
+                            "which is as many as it keeps at once" % MAX_LOTS)
+
+    def _prune_lots(self):
+        """Keep every non-terminal Lightning order intact, and bound finished
+        records by dropping confirmed-void entries first, then stale-unconfirmed
+        expired entries, and delivered entries last."""
+        active = []
+        delivered = []
+        stale = []
+        void = []
+        for lot in self.lots:
+            st = self._lot_state(lot)
+            if st not in LOT_TERMINAL:
+                active.append(lot)
+            elif st == LOT_DELIVERED:
+                delivered.append(lot)
+            elif lot.get("stale_unconfirmed"):
+                stale.append(lot)
+            else:
+                void.append(lot)
+        keep_delivered = delivered[-MAX_DONE_LOTS:]
+        room = max(0, MAX_DONE_LOTS - len(keep_delivered))
+        keep_stale = stale[-room:] if room else []
+        room_void = max(0, room - len(keep_stale))
+        keep_void = void[-room_void:] if room_void else []
+        self.lots = keep_void + keep_stale + keep_delivered + active
+
+    def add_lot(self, lot):
+        self._prune_lots()
+        self.lots = self.lots + [lot]
+        return lot
+
+    def drop_pending_lot(self, pending_id):
+        self.lots = [x for x in self.lots if x.get("pending_id") != pending_id]
+
+    def update_lot(self, lot, state, fields=None, confirmed_by_receiver=False):
+        """Move `lot` to `state`, recording its allocation and purchase entry
+        once it reaches `delivered`."""
+        changed = False
+        if confirmed_by_receiver and lot.get("stale_unconfirmed"):
+            lot.pop("stale_unconfirmed", None)
+            changed = True
+        for k, v in (fields or {}).items():
+            if v is not None and lot.get(k) != v:
+                lot[k] = v
+                changed = True
+        cur = self._lot_state(lot)
+        if cur == LOT_DELIVERED:
+            state = LOT_DELIVERED
+        if state != cur or lot.get("state") != state:
+            lot["state"] = state
+            changed = True
+        if lot.get("reserve_txid"):
+            self.expect_remainder_at(lot["reserve_txid"], 1)
+        if state == LOT_DELIVERED and not lot.get("counted"):
+            self._record_lot_delivery(lot)
+            changed = True
+        if changed:
+            self._prune_lots()
+        return changed
+
+    def _record_lot_delivery(self, lot):
+        lot["counted"] = True
+        acct = lot.get("account")
+        if not acct:
+            return
+        h = lot.get("payment_hash")
+        pay_atoms = self._lot_payment_atoms(lot)
+        tok_atoms = int(lot["token_atoms"])
+        txid = str(lot["claim_txid"]).lower() if lot.get("claim_txid") else None
+        existing = next((e for e in self.purchases.get(acct, [])
+                         if (h and e.get("payment_hash") == h)
+                         or (txid and e.get("txid") == txid)), None)
+        if existing is not None:
+            if txid and not existing.get("txid"):
+                existing["txid"] = txid
+                self.by_txid[txid] = acct
+            return
+        self.allocations[acct] = self.allocations.get(acct, 0) + pay_atoms
+        entry = {
+            "txid": txid,
+            "payment_hash": h,
+            "token_atoms": tok_atoms,
+            "payment_atoms": pay_atoms,
+            "sats": int(lot.get("sats") or 0),
+            "at": int(time.time()),
+            "verified": True,
+        }
+        if lot.get("distribution_id"):
+            entry["distribution_id"] = lot["distribution_id"]
+        self.purchases.setdefault(acct, []).append(entry)
+        if txid:
+            self.by_txid[txid] = acct
+
     def index_purchases(self):
         """Rebuild the transaction index from the ledger, after a load."""
         self.by_txid = {e["txid"]: acct
@@ -630,6 +785,10 @@ class Sale:
         for t in self.takes:
             if t.get("state") != TAKE_VOID:
                 t.update({"state": TAKE_VOID, "reason": "the sale's funding was undone by a reorg"})
+        for lot in self.lots:
+            lot.pop("counted", None)
+            if self._lot_state(lot) not in LOT_VOID:
+                lot["state"] = LOT_RETURNED
         self.allocations = {}
         if self.capped:
             # The purchases went with the funding, and so did their totals: a

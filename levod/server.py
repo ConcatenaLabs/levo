@@ -314,6 +314,13 @@ class App:
         # how a share of a round is attributed to its buyer.
         leaf_url = (os.environ.get("LEVOD_LEAF_OPERATOR") or "").strip().rstrip("/")
         self.leaf_operator = LV.LeafOperator(leaf_url) if leaf_url else None
+        try:
+            self.local_receivers = M.parse_local_receivers(
+                os.environ.get("LEVOD_LOCAL_RECEIVERS"))
+        except ValueError as e:
+            sys.stderr.write("<3>levod: LEVOD_LOCAL_RECEIVERS: %s. levod is not starting.\n"
+                             % str(e).rstrip("."))
+            raise SystemExit(ST.BAD_STATE_EXIT)
         self.market = M.Platform(self.store, self.reader, self.rails, self.node,
                                  hrp=lambda: self.hrp, payment_asset=payment_asset,
                                  payment_label=payment_label,
@@ -322,6 +329,7 @@ class App:
                                  operators=self.operators,
                                  registry_url=self.registry_url,
                                  leaf_operator=self.leaf_operator,
+                                 local_receivers=self.local_receivers,
                                  on_stale=lambda: self.watcher and self.watcher.nudge())
         self.board_cache = {}            # (version, height, query) -> (expires, body)
         watch_node = self.node.with_timeout(WATCHER_RPC_TIMEOUT) \

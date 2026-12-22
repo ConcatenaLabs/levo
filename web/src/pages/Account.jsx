@@ -212,7 +212,7 @@ function MyPositions() {
           <div className="kv" style={{ marginTop: '.5rem' }}><span>Committed</span><b>{money(p.committed_atoms, (p.payment || fallbackPay).asset, p.payment)}</b></div>
           <div className="kv"><span>Still open in your cap</span><b>{money(p.allowance_remaining_atoms, (p.payment || fallbackPay).asset, p.payment)}</b></div>
           {p.purchases.map((e) => (
-            <div key={e.txid + e.at} className="small dim" style={{ marginTop: '.4rem' }}>
+            <div key={(e.txid || e.payment_hash || '') + e.at} className="small dim" style={{ marginTop: '.4rem' }}>
               {timeLabel(e.at)}: {amount(e.token_atoms, p.decimals)} {p.ticker} for {money(e.payment_atoms, (p.payment || fallbackPay).asset, p.payment)}
               {e.txid && <> · <Hex value={e.txid} href={explorer('tx', e.txid)} short={12} label="transaction id" /></>}
               {e.verified === true ? ' · treasury payment checked' : e.verified === false ? '' : ' · not checked on chain'}

@@ -301,15 +301,34 @@ class Watcher:
                 except Exception as e:
                     errors.append("%s strays: %s" % (slug, e))
 
-        # A save that failed leaves the platform's state ahead of the disk;
-        # trying again every poll is the only thing that recovers a full disk
-        # once it has been emptied, and it is free when nothing is wrong.
+        # Save on-chain reconciliation BEFORE polling any third-party Lightning
+        # receivers, so a slow or failing receiver never delays chain truth.
         store = getattr(self.market, "store", None)
         if changed or dirty or (store is not None and store.dirty):
             try:
                 self.market.save()
             except Exception as e:
                 errors.append("saving the state file: %s" % e)
+
+        # Lightning orders in flight: polled AFTER chain state is reconciled
+        # and saved, under a bounded per-sale and per-poll wall-clock budget
+        # with exponential backoff on slow or failing receivers.
+        lot_slugs = [slug for slug, p in sales if getattr(p.sale, "lots", None)]
+        if lot_slugs:
+            refresh_watcher = getattr(self.market, "refresh_watcher_lots", None)
+            if refresh_watcher is not None:
+                try:
+                    refresh_watcher(lot_slugs, log=self.log)
+                except Exception as e:
+                    self.log("watcher: lots: %s" % e)
+            else:
+                refresh_lots = getattr(self.market, "refresh_sale_lots", None)
+                if refresh_lots is not None:
+                    for slug in lot_slugs:
+                        try:
+                            refresh_lots(slug)
+                        except Exception as e:
+                            self.log("watcher: %s lots: %s" % (slug, e))
         self.unverified = sorted(
             slug for slug, p in sales
             if (p.sale.funding or {}).get("unverifiable"))

@@ -345,7 +345,7 @@ function LedgerPanel({ project }) {
           <table className="terms">
             <tbody>
               {page.purchases.map((e) => (
-                <tr key={e.txid + e.account}>
+                <tr key={(e.txid || e.payment_hash || e.at) + e.account}>
                   <th style={{ fontWeight: 400 }}>
                     <span className="mono">{shortHex(e.account, 6, 4)}</span>
                     <div className="dim small">{timeLabel(e.at)}</div>

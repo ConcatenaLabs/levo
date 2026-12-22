@@ -355,6 +355,32 @@ def preimage_hash(preimage):
 DEFAULT_TIMEOUT = 6 * 3600
 
 
+def _check_receiver_url_syntax(raw):
+    """Validate the structural shape of a receiver URL: http or https, a host,
+    a valid port, and no credentials, query string, fragment, whitespace,
+    control characters or relative path segments."""
+    from urllib.parse import urlsplit
+    url = str(raw or "").strip().rstrip("/")
+    if not url or len(url) > 500 or any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7f for c in url):
+        raise ValueError("the receiver's address must be a single http(s) URL")
+    p = urlsplit(url)
+    if p.scheme not in ("http", "https") or not p.hostname:
+        raise ValueError("the receiver's address must be an http(s) URL")
+    if p.username is not None or p.password is not None or "@" in p.netloc:
+        raise ValueError("the receiver's address cannot carry credentials")
+    if p.query or p.fragment:
+        raise ValueError("the receiver's address cannot carry a query string or fragment")
+    try:
+        port = p.port
+    except ValueError:
+        raise ValueError("the receiver's address carries an invalid port")
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError("the receiver's address carries an invalid port")
+    if any(seg in (".", "..") for seg in p.path.split("/")):
+        raise ValueError("the receiver's address cannot carry relative path segments")
+    return url
+
+
 class LightningTerms:
     """What a sale's Lightning half publishes.
 
@@ -370,6 +396,9 @@ class LightningTerms:
     def __init__(self, receiver_xonly, receiver_url, btc_num, btc_den, bond_asset, bond_atoms,
                  fee_allowance, timeout_seconds=DEFAULT_TIMEOUT, vest_locktime=0):
         self.receiver_xonly = _xonly(receiver_xonly, "the receiver key").hex()
+        # Keep deserialisation tolerant so existing state files load cleanly on
+        # startup; `market.py` enforces strict URL syntax, scheme and public-IP
+        # resolution whenever a project is listed and on every receiver call.
         self.receiver_url = str(receiver_url or "").strip().rstrip("/")
         if not self.receiver_url.startswith(("http://", "https://")):
             raise ValueError("the receiver's address must be an http(s) URL")

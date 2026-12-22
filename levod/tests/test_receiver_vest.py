@@ -74,6 +74,8 @@ class Ln:
         self.state = "open"
         self.settled = []
         self.cancelled = []
+        self.cltv_expiry = 240
+        self.blockheight = 200
 
     def hold(self, h, msat):
         pass
@@ -83,7 +85,8 @@ class Ln:
                 "bolt11": "lnbcrt1", "expires_at": NOW + expiry}
 
     def held(self, h):
-        return {"state": self.state, "received_msat": 10 ** 12}
+        return {"state": self.state, "received_msat": 10 ** 12,
+                "cltv_expiry": self.cltv_expiry, "blockheight": self.blockheight}
 
     def settle(self, h, preimage):
         self.settled.append(h)
@@ -179,8 +182,8 @@ def make(t_=None, arca=None, sale_atoms=1_000_000):
     sale = t_ or terms()
     funding = {"txid": "dd" * 32, "vout": 0, "atoms": sale_atoms}
     path = Path(tempfile.mkdtemp()) / "state.json"
-    r = RCV.Receiver(SECRET, ln, node, lambda slug: (sale, funding), path, arca=arca,
-                     now=lambda: NOW)
+    r = RCV.Receiver(SECRET, ln, node, lambda slug: (sale, funding), path, slugs=["s"],
+                     arca=arca, now=lambda: NOW)
     return r, node, ln, arca
 
 

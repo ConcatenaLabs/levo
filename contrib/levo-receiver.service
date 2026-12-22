@@ -14,6 +14,7 @@ EnvironmentFile=/etc/sequentia/levo-receiver.env
 ExecStart=/usr/bin/python3 /root/sequentia/levo/levod/receiver.py
 Restart=always
 RestartSec=5
+RestartPreventExitStatus=78
 StandardOutput=journal
 StandardError=journal
 # It talks to the Lightning node through its socket, which lives in that
