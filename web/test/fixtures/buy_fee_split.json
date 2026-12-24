@@ -1,0 +1,341 @@
+{
+ "partial": {
+  "name": "partial",
+  "hex": "020000000102abababababababababababababababababababababababababababababababab0100000000ffffffffcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0000000000ffffffff0601aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0100000002540be40000160014cccccccccccccccccccccccccccccccccccccccc01deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a01000000008f0d180000225120defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a3401aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0100000014f46b0400002251205d39a05754bca2303b8259cb29a9d82927b8eb1cdd1f37228fdcbb06dc1aaee601deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a010000000005f5e10000225120463b3d9f662621fb1b4be8fbbe2520125a216cdfc9dae3debcba4850c690d45b01deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a01000000009502f51800160014dddddddddddddddddddddddddddddddddddddddd01deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a0100000000000003e8000000000000000002fd9601cdc95188cd769376935293d59f63cd769376935293ce518820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa8763cd769376935293d1cdca7b8888cd769376935293cf5188760800ca9a3b00000000df6967080000000000000000686708000000000000000068d869760800ca9a3b00000000df69080100000000000000d969080300000000000000d769080400000000000000da697776089001000000000000d969081027000000000000da69777c78d869cd769376938bce518820deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a88cd769376938bd1518820defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a3488cd769376938bcf51887cdf69760800000000000000008763755167cd769376935393ce518820deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a88cd769376935393d1518820463b3d9f662621fb1b4be8fbbe2520125a216cdfc9dae3debcba4850c690d45b88cd769376935393cf51887cdf6841c450929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0031d6f06418bdeef212a569c050bd5cf4b5e6e874098992e2bbb04645bb741ff0000000000000000000000000000000000",
+  "terms": {
+   "token_asset": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "payment_asset": "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de",
+   "price_num": 1,
+   "price_den": 4,
+   "treasury_prog": "defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34",
+   "treasury_ver": 1,
+   "min_lot": "1000000000",
+   "close_locktime": 2000000000,
+   "reclaim_xonly": "1be68a5a028f2601d0e80d468c344ba331d611b96c358b6032e8b4da0547fc11",
+   "total_atoms": "100000000000",
+   "fee_bps": 400,
+   "fee_prog": "463b3d9f662621fb1b4be8fbbe2520125a216cdfc9dae3debcba4850c690d45b",
+   "fee_ver": 1
+  },
+  "sale_script_pubkey": "51205d39a05754bca2303b8259cb29a9d82927b8eb1cdd1f37228fdcbb06dc1aaee6",
+  "treasury_script_pubkey": "5120defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34",
+  "fee_script_pubkey": "5120463b3d9f662621fb1b4be8fbbe2520125a216cdfc9dae3debcba4850c690d45b",
+  "token_addr": "tb1qenxvenxvenxvenxvenxvenxvenxvenxvvnpwh7",
+  "change_addr": "tb1qmhwamhwamhwamhwamhwamhwamhwamhwa7dknzv",
+  "plan": {
+   "sale": "t",
+   "buyer": "b",
+   "token_atoms": "10000000000",
+   "payment_atoms": "2500000000",
+   "remainder_atoms": "90000000000",
+   "covenant": {
+    "input_index": 0,
+    "outpoint": {
+     "txid": "abababababababababababababababababababababababababababababababab",
+     "vout": 1,
+     "atoms": 100000000000
+    },
+    "script_pubkey": "51205d39a05754bca2303b8259cb29a9d82927b8eb1cdd1f37228fdcbb06dc1aaee6",
+    "witness": [
+     "cdc95188cd769376935293d59f63cd769376935293ce518820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa8763cd769376935293d1cdca7b8888cd769376935293cf5188760800ca9a3b00000000df6967080000000000000000686708000000000000000068d869760800ca9a3b00000000df69080100000000000000d969080300000000000000d769080400000000000000da697776089001000000000000d969081027000000000000da69777c78d869cd769376938bce518820deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a88cd769376938bd1518820defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a3488cd769376938bcf51887cdf69760800000000000000008763755167cd769376935393ce518820deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a88cd769376935393d1518820463b3d9f662621fb1b4be8fbbe2520125a216cdfc9dae3debcba4850c690d45b88cd769376935393cf51887cdf68",
+     "c450929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0031d6f06418bdeef212a569c050bd5cf4b5e6e874098992e2bbb04645bb741ff"
+    ],
+    "note": "the sell leaf needs no signature and no witness data beyond the leaf and its control block"
+   },
+   "required_outputs": [
+    {
+     "index": 1,
+     "role": "treasury payment",
+     "asset": "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de",
+     "min_atoms": "2400000000",
+     "script_pubkey": "5120defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34",
+     "why": "the sell leaf checks this output pays the project at least its share of the ceiling price for what you take"
+    },
+    {
+     "index": 2,
+     "role": "unsold remainder, re-rested",
+     "asset": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "exact_atoms": "90000000000",
+     "script_pubkey": "51205d39a05754bca2303b8259cb29a9d82927b8eb1cdd1f37228fdcbb06dc1aaee6",
+     "why": "the leaf requires the remainder to return to the identical covenant, so the sale keeps resting"
+    },
+    {
+     "index": 3,
+     "role": "platform fee",
+     "asset": "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de",
+     "min_atoms": "100000000",
+     "script_pubkey": "5120463b3d9f662621fb1b4be8fbbe2520125a216cdfc9dae3debcba4850c690d45b",
+     "why": "the sell leaf checks this output pays the platform fee collector its share of the purchase price"
+    }
+   ],
+   "your_tokens": {
+    "asset": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "atoms": 10000000000,
+    "why": "the tokens you bought; put them at any output the covenant does not check (index 0, or index 4 or later)"
+   },
+   "treasury_atoms": "2400000000",
+   "fee_atoms": "100000000",
+   "fee_bps": 400
+  },
+  "outputs": [
+   {
+    "index": 0,
+    "asset": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "atoms": 10000000000,
+    "script_pubkey": "0014cccccccccccccccccccccccccccccccccccccccc",
+    "role": "your tokens"
+   },
+   {
+    "index": 1,
+    "asset": "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de",
+    "atoms": 2400000000,
+    "script_pubkey": "5120defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34",
+    "role": "treasury credit, checked by the covenant"
+   },
+   {
+    "index": 2,
+    "asset": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "atoms": 90000000000,
+    "script_pubkey": "51205d39a05754bca2303b8259cb29a9d82927b8eb1cdd1f37228fdcbb06dc1aaee6",
+    "role": "unsold remainder, re-rested at the sale address"
+   },
+   {
+    "index": 3,
+    "asset": "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de",
+    "atoms": 100000000,
+    "script_pubkey": "5120463b3d9f662621fb1b4be8fbbe2520125a216cdfc9dae3debcba4850c690d45b",
+    "role": "platform fee, checked by the covenant"
+   },
+   {
+    "index": 4,
+    "asset": "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de",
+    "atoms": 2499999000,
+    "script_pubkey": "0014dddddddddddddddddddddddddddddddddddddddd",
+    "role": "your change"
+   },
+   {
+    "index": 5,
+    "asset": "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de",
+    "atoms": 1000,
+    "script_pubkey": "",
+    "role": "network fee"
+   }
+  ]
+ },
+ "full": {
+  "name": "full",
+  "hex": "020000000102abababababababababababababababababababababababababababababababab0100000000ffffffffcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0000000000ffffffff0501aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0100000002540be40000160014cccccccccccccccccccccccccccccccccccccccc01deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a01000000008f0d180000225120defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a3401deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a01000000009502f51800160014dddddddddddddddddddddddddddddddddddddddd01deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a010000000005f5e10000225120463b3d9f662621fb1b4be8fbbe2520125a216cdfc9dae3debcba4850c690d45b01deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a0100000000000003e8000000000000000002fd9601cdc95188cd769376935293d59f63cd769376935293ce518820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa8763cd769376935293d1cdca7b8888cd769376935293cf5188760800ca9a3b00000000df6967080000000000000000686708000000000000000068d869760800ca9a3b00000000df69080100000000000000d969080300000000000000d769080400000000000000da697776089001000000000000d969081027000000000000da69777c78d869cd769376938bce518820deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a88cd769376938bd1518820defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a3488cd769376938bcf51887cdf69760800000000000000008763755167cd769376935393ce518820deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a88cd769376935393d1518820463b3d9f662621fb1b4be8fbbe2520125a216cdfc9dae3debcba4850c690d45b88cd769376935393cf51887cdf6841c450929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0031d6f06418bdeef212a569c050bd5cf4b5e6e874098992e2bbb04645bb741ff000000000000000000000000000000",
+  "terms": {
+   "token_asset": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "payment_asset": "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de",
+   "price_num": 1,
+   "price_den": 4,
+   "treasury_prog": "defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34",
+   "treasury_ver": 1,
+   "min_lot": "1000000000",
+   "close_locktime": 2000000000,
+   "reclaim_xonly": "1be68a5a028f2601d0e80d468c344ba331d611b96c358b6032e8b4da0547fc11",
+   "total_atoms": "10000000000",
+   "fee_bps": 400,
+   "fee_prog": "463b3d9f662621fb1b4be8fbbe2520125a216cdfc9dae3debcba4850c690d45b",
+   "fee_ver": 1
+  },
+  "sale_script_pubkey": "51205d39a05754bca2303b8259cb29a9d82927b8eb1cdd1f37228fdcbb06dc1aaee6",
+  "treasury_script_pubkey": "5120defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34",
+  "fee_script_pubkey": "5120463b3d9f662621fb1b4be8fbbe2520125a216cdfc9dae3debcba4850c690d45b",
+  "token_addr": "tb1qenxvenxvenxvenxvenxvenxvenxvenxvvnpwh7",
+  "change_addr": "tb1qmhwamhwamhwamhwamhwamhwamhwamhwa7dknzv",
+  "plan": {
+   "sale": "t",
+   "buyer": "b",
+   "token_atoms": "10000000000",
+   "payment_atoms": "2500000000",
+   "remainder_atoms": "0",
+   "covenant": {
+    "input_index": 0,
+    "outpoint": {
+     "txid": "abababababababababababababababababababababababababababababababab",
+     "vout": 1,
+     "atoms": 10000000000
+    },
+    "script_pubkey": "51205d39a05754bca2303b8259cb29a9d82927b8eb1cdd1f37228fdcbb06dc1aaee6",
+    "witness": [
+     "cdc95188cd769376935293d59f63cd769376935293ce518820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa8763cd769376935293d1cdca7b8888cd769376935293cf5188760800ca9a3b00000000df6967080000000000000000686708000000000000000068d869760800ca9a3b00000000df69080100000000000000d969080300000000000000d769080400000000000000da697776089001000000000000d969081027000000000000da69777c78d869cd769376938bce518820deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a88cd769376938bd1518820defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a3488cd769376938bcf51887cdf69760800000000000000008763755167cd769376935393ce518820deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a88cd769376935393d1518820463b3d9f662621fb1b4be8fbbe2520125a216cdfc9dae3debcba4850c690d45b88cd769376935393cf51887cdf68",
+     "c450929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0031d6f06418bdeef212a569c050bd5cf4b5e6e874098992e2bbb04645bb741ff"
+    ],
+    "note": "the sell leaf needs no signature and no witness data beyond the leaf and its control block"
+   },
+   "required_outputs": [
+    {
+     "index": 1,
+     "role": "treasury payment",
+     "asset": "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de",
+     "min_atoms": "2400000000",
+     "script_pubkey": "5120defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34",
+     "why": "the sell leaf checks this output pays the project at least its share of the ceiling price for what you take"
+    },
+    {
+     "index": 3,
+     "role": "platform fee",
+     "asset": "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de",
+     "min_atoms": "100000000",
+     "script_pubkey": "5120463b3d9f662621fb1b4be8fbbe2520125a216cdfc9dae3debcba4850c690d45b",
+     "why": "the sell leaf checks this output pays the platform fee collector its share of the purchase price"
+    }
+   ],
+   "your_tokens": {
+    "asset": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "atoms": 10000000000,
+    "why": "the tokens you bought; put them at any output the covenant does not check (index 0, or index 4 or later); on a full buy with a platform fee, output 2 must be an explicit non-token output before the fee at output 3"
+   },
+   "treasury_atoms": "2400000000",
+   "fee_atoms": "100000000",
+   "fee_bps": 400
+  },
+  "outputs": [
+   {
+    "index": 0,
+    "asset": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "atoms": 10000000000,
+    "script_pubkey": "0014cccccccccccccccccccccccccccccccccccccccc",
+    "role": "your tokens"
+   },
+   {
+    "index": 1,
+    "asset": "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de",
+    "atoms": 2400000000,
+    "script_pubkey": "5120defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34",
+    "role": "treasury credit, checked by the covenant"
+   },
+   {
+    "index": 2,
+    "asset": "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de",
+    "atoms": 2499999000,
+    "script_pubkey": "0014dddddddddddddddddddddddddddddddddddddddd",
+    "role": "your change"
+   },
+   {
+    "index": 3,
+    "asset": "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de",
+    "atoms": 100000000,
+    "script_pubkey": "5120463b3d9f662621fb1b4be8fbbe2520125a216cdfc9dae3debcba4850c690d45b",
+    "role": "platform fee, checked by the covenant"
+   },
+   {
+    "index": 4,
+    "asset": "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de",
+    "atoms": 1000,
+    "script_pubkey": "",
+    "role": "network fee"
+   }
+  ]
+ },
+ "zero_fee": {
+  "name": "zero_fee",
+  "hex": "020000000102abababababababababababababababababababababababababababababababab0100000000ffffffffcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd0000000000ffffffff0501aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01000000000000001400160014cccccccccccccccccccccccccccccccccccccccc01deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a01000000000000001400225120defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a3401aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa0100000000000003d400225120e4670fbd63837df96bca6d977eb5f7b37ad6e4b91ba3135733a5097a5853c98c01deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a01000000000000131000160014dddddddddddddddddddddddddddddddddddddddd01deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a010000000000000064000000000000000002fd9601cdc95188cd769376935293d59f63cd769376935293ce518820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa8763cd769376935293d1cdca7b8888cd769376935293cf518876080a00000000000000df6967080000000000000000686708000000000000000068d86976080a00000000000000df69080100000000000000d969080000000000000000d769080100000000000000da697776089001000000000000d969081027000000000000da69777c78d869cd769376938bce518820deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a88cd769376938bd1518820defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a3488cd769376938bcf51887cdf69760800000000000000008763755167cd769376935393ce518820deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a88cd769376935393d1518820463b3d9f662621fb1b4be8fbbe2520125a216cdfc9dae3debcba4850c690d45b88cd769376935393cf51887cdf6841c450929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0031d6f06418bdeef212a569c050bd5cf4b5e6e874098992e2bbb04645bb741ff000000000000000000000000000000",
+  "terms": {
+   "token_asset": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "payment_asset": "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de",
+   "price_num": 1,
+   "price_den": 1,
+   "treasury_prog": "defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34",
+   "treasury_ver": 1,
+   "min_lot": "10",
+   "close_locktime": 2000000000,
+   "reclaim_xonly": "1be68a5a028f2601d0e80d468c344ba331d611b96c358b6032e8b4da0547fc11",
+   "total_atoms": "1000",
+   "fee_bps": 400,
+   "fee_prog": "463b3d9f662621fb1b4be8fbbe2520125a216cdfc9dae3debcba4850c690d45b",
+   "fee_ver": 1
+  },
+  "sale_script_pubkey": "5120e4670fbd63837df96bca6d977eb5f7b37ad6e4b91ba3135733a5097a5853c98c",
+  "treasury_script_pubkey": "5120defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34",
+  "fee_script_pubkey": "5120463b3d9f662621fb1b4be8fbbe2520125a216cdfc9dae3debcba4850c690d45b",
+  "token_addr": "tb1qenxvenxvenxvenxvenxvenxvenxvenxvvnpwh7",
+  "change_addr": "tb1qmhwamhwamhwamhwamhwamhwamhwamhwa7dknzv",
+  "plan": {
+   "sale": "t",
+   "buyer": "b",
+   "token_atoms": "20",
+   "payment_atoms": "20",
+   "remainder_atoms": "980",
+   "covenant": {
+    "input_index": 0,
+    "outpoint": {
+     "txid": "abababababababababababababababababababababababababababababababab",
+     "vout": 1,
+     "atoms": 1000
+    },
+    "script_pubkey": "5120e4670fbd63837df96bca6d977eb5f7b37ad6e4b91ba3135733a5097a5853c98c",
+    "witness": [
+     "cdc95188cd769376935293d59f63cd769376935293ce518820aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa8763cd769376935293d1cdca7b8888cd769376935293cf518876080a00000000000000df6967080000000000000000686708000000000000000068d86976080a00000000000000df69080100000000000000d969080000000000000000d769080100000000000000da697776089001000000000000d969081027000000000000da69777c78d869cd769376938bce518820deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a88cd769376938bd1518820defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a3488cd769376938bcf51887cdf69760800000000000000008763755167cd769376935393ce518820deb9044d8fa54b848820dd7d71150dc1c0ba65cd6e76a7ca606a5eda3955512a88cd769376935393d1518820463b3d9f662621fb1b4be8fbbe2520125a216cdfc9dae3debcba4850c690d45b88cd769376935393cf51887cdf68",
+     "c450929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0031d6f06418bdeef212a569c050bd5cf4b5e6e874098992e2bbb04645bb741ff"
+    ],
+    "note": "the sell leaf needs no signature and no witness data beyond the leaf and its control block"
+   },
+   "required_outputs": [
+    {
+     "index": 1,
+     "role": "treasury payment",
+     "asset": "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de",
+     "min_atoms": "20",
+     "script_pubkey": "5120defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34",
+     "why": "the sell leaf checks this output pays the project at least its share of the ceiling price for what you take"
+    },
+    {
+     "index": 2,
+     "role": "unsold remainder, re-rested",
+     "asset": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+     "exact_atoms": "980",
+     "script_pubkey": "5120e4670fbd63837df96bca6d977eb5f7b37ad6e4b91ba3135733a5097a5853c98c",
+     "why": "the leaf requires the remainder to return to the identical covenant, so the sale keeps resting"
+    }
+   ],
+   "your_tokens": {
+    "asset": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "atoms": 20,
+    "why": "the tokens you bought; put them at any output the covenant does not check (index 0, or index 4 or later)"
+   },
+   "treasury_atoms": "20",
+   "fee_atoms": "0",
+   "fee_bps": 400
+  },
+  "outputs": [
+   {
+    "index": 0,
+    "asset": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "atoms": 20,
+    "script_pubkey": "0014cccccccccccccccccccccccccccccccccccccccc",
+    "role": "your tokens"
+   },
+   {
+    "index": 1,
+    "asset": "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de",
+    "atoms": 20,
+    "script_pubkey": "5120defdea4cdb677750a420fee807eacf21eb9898ae79b9768766e4faa04a2d4a34",
+    "role": "treasury credit, checked by the covenant"
+   },
+   {
+    "index": 2,
+    "asset": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "atoms": 980,
+    "script_pubkey": "5120e4670fbd63837df96bca6d977eb5f7b37ad6e4b91ba3135733a5097a5853c98c",
+    "role": "unsold remainder, re-rested at the sale address"
+   },
+   {
+    "index": 3,
+    "asset": "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de",
+    "atoms": 4880,
+    "script_pubkey": "0014dddddddddddddddddddddddddddddddddddddddd",
+    "role": "your change"
+   },
+   {
+    "index": 4,
+    "asset": "2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de",
+    "atoms": 100,
+    "script_pubkey": "",
+    "role": "network fee"
+   }
+  ]
+ }
+}

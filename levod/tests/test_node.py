@@ -863,6 +863,198 @@ def run(ok, rig):
               "a time locktime on a height-closed sale is refused for being the wrong kind",
               str(e))
 
+    # --- fee-split covenant (96% treasury / 4% platform fee) on a real node ---
+    h = node.chain_height()
+    fee_addr = w("getnewaddress", "", "bech32")
+    fee_ver, fee_prog = ADDR.witness_program(fee_addr, "ert")
+    fee_plat = M.Platform(ST.Store(os.path.join(rig.root, "state-fee.json")),
+                          plat.stake, plat.rails, node, hrp="ert",
+                          payment_asset=pay, payment_label="PAY",
+                          fee_bps=400, fee_address=fee_addr)
+    fee_plat.list_project(issuer, {"slug": "fee4", "name": "Fee Four", "ticker": "FF4",
+                                   "summary": "s", "description": "d"},
+                          terms(h + 500, total=2_000))
+    F4 = fee_plat.projects["fee4"]
+    ok.eq(F4.sale.terms.fee_bps, 400, "fee-split sale commits 400 bps")
+    ok.eq(F4.sale.terms.fee_prog, fee_prog, "fee-split sale commits fee collector program")
+    ok.eq(F4.sale.terms.fee_ver, fee_ver, "fee-split sale commits fee collector witness version")
+    # Lock tokens into the fee-split covenant and confirm.
+    f4_txid = w("sendtoaddress", address=fee_plat.sale_address(F4.sale),
+                amount=F4.sale.terms.total_atoms // COIN,
+                assetlabel=token, fee_asset_label="bitcoin")
+    rig.mine()
+    fee_plat.confirm_lock(issuer, "fee4")
+    ok.eq(F4.sale.status, S.LIVE, "fee-split sale is live on chain")
+
+    # Partial buy: 1,000 tokens at 1/4 = 250 PAY -> 240 PAY treasury (96%), 10 PAY fee (4%).
+    f4_buy = 1_000 * COIN
+    f4_plan = F4.sale.plan_buy("buyer", tier, token_atoms=f4_buy, height=node.chain_height())
+    ok.eq(f4_plan.treasury_atoms, 240 * COIN, "partial fee-split buy routes 96% to treasury")
+    ok.eq(f4_plan.fee_atoms, 10 * COIN, "partial fee-split buy routes 4% to fee collector")
+    f4_ins = pay_input(300 * COIN)
+    f4_built = TX.build_buy(F4.sale, f4_plan, {
+        "token_script_pubkey": dest_spk(),
+        "change_script_pubkey": dest_spk(),
+        "inputs": f4_ins,
+        "fee_atoms": 1_000,
+        "fee_asset": pay,
+    }, hrp="ert")
+    f4_signed = w("signrawtransactionwithwallet", f4_built["unsigned_tx_hex"])
+    f4_final = TX.set_witness(f4_signed["hex"], 0, F4.sale.cov.sell_witness())
+    allowed, why = accept(f4_final)
+    ok.ok(allowed, "sequentiad accepts a 96%/4% partial fee-split covenant spend", why)
+
+    # Consensus enforcement: underpaying the 4% platform fee output by 1 atom must be rejected.
+    bad_plan = copy.copy(f4_plan)
+    bad_plan.treasury_atoms = f4_plan.treasury_atoms + 1
+    bad_plan.fee_atoms = f4_plan.fee_atoms - 1
+    bad_built = TX.build_buy(F4.sale, bad_plan, {
+        "token_script_pubkey": dest_spk(),
+        "change_script_pubkey": dest_spk(),
+        "inputs": f4_ins,
+        "fee_atoms": 1_000,
+        "fee_asset": pay,
+    }, hrp="ert")
+    bad_signed = w("signrawtransactionwithwallet", bad_built["unsigned_tx_hex"])
+    bad_final = TX.set_witness(bad_signed["hex"], 0, F4.sale.cov.sell_witness())
+    allowed_bad, why_bad = accept(bad_final)
+    ok.ok(not allowed_bad, "sequentiad rejects a spend that underpays the 4% platform fee by 1 atom", why_bad)
+
+    # Broadcast valid partial buy, mine, and verify full buy of remainder also confirms.
+    f4_tx1 = w("sendrawtransaction", f4_final)
+    rig.mine()
+    fee_plat.record_purchase("buyer", "fee4", f4_tx1, f4_buy, f4_plan.payment_atoms)
+    F4.sale.rest_on(f4_tx1, F4.sale.terms.remainder_vout(0), 1_000 * COIN)
+    f4_plan2 = F4.sale.plan_buy("buyer", tier, token_atoms=1_000 * COIN, height=node.chain_height())
+    f4_ins2 = pay_input(300 * COIN)
+    f4_built2 = TX.build_buy(F4.sale, f4_plan2, {
+        "token_script_pubkey": dest_spk(),
+        "change_script_pubkey": dest_spk(),
+        "inputs": f4_ins2,
+        "fee_atoms": 1_000,
+        "fee_asset": pay,
+    }, hrp="ert")
+    f4_signed2 = w("signrawtransactionwithwallet", f4_built2["unsigned_tx_hex"])
+    f4_final2 = TX.set_witness(f4_signed2["hex"], 0, F4.sale.cov.sell_witness())
+    allowed2, why2 = accept(f4_final2)
+    ok.ok(allowed2, "sequentiad accepts a 96%/4% full fee-split covenant spend", why2)
+    w("sendrawtransaction", f4_final2)
+    rig.mine()
+
+    # --- cross-covenant slot disjointness (fee-free + fee-split in one tx) ---
+    # Mix a fee-free sale (input 0, treasury at 2*0=0) and a 4% fee-split sale
+    # (input 1, treasury at 4*1+1=5, remainder at 4*1+2=6, fee at 4*1+3=7)
+    # sharing the exact same treasury and payment asset in ONE transaction.
+    # Also proves fee-split works at input k >= 1 and cannot share a treasury
+    # output with any fee-free covenant (even 2a vs odd 4b+1/4b+3).
+    h = node.chain_height()
+    plat.list_project(issuer, {"slug": "mixplain", "name": "Mix Plain", "ticker": "MXP",
+                               "summary": "s", "description": "d"},
+                      terms(h + 501, total=1_000))
+    MP = plat.projects["mixplain"]
+    mp_txid = w("sendtoaddress", address=plat.sale_address(MP.sale),
+                amount=MP.sale.terms.total_atoms // COIN,
+                assetlabel=token, fee_asset_label="bitcoin")
+    fee_plat.list_project(issuer, {"slug": "mixfee", "name": "Mix Fee", "ticker": "MXF",
+                                   "summary": "s", "description": "d"},
+                          terms(h + 502, total=1_000))
+    MF = fee_plat.projects["mixfee"]
+    mf_txid = w("sendtoaddress", address=fee_plat.sale_address(MF.sale),
+                amount=MF.sale.terms.total_atoms // COIN,
+                assetlabel=token, fee_asset_label="bitcoin")
+    rig.mine()
+    plat.confirm_lock(issuer, "mixplain")
+    fee_plat.confirm_lock(issuer, "mixfee")
+
+    mix_in = pay_input(1_000 * COIN)[0]
+    buyer_tok_spk = bytes.fromhex(dest_spk())
+    buyer_chg_spk = bytes.fromhex(dest_spk())
+    # Each sale sells 1,000 tokens at 1/4 = 250 PAY.
+    # Plain (input 0): needs 250 PAY to treasury at vout 0, non-token at vout 1.
+    # Fee (input 1): needs 240 PAY to treasury at vout 5, non-token at vout 6, 10 PAY to fee at vout 7.
+    # Attempt to underpay by omitting/shorting vout 5 (reusing vout 0 only) must be rejected.
+    bad_mix = TX.Transaction()
+    bad_mix.vin.append(TX.TxIn(MP.sale.funding["txid"], MP.sale.funding["vout"], witness=MP.sale.cov.sell_witness()))
+    bad_mix.vin.append(TX.TxIn(MF.sale.funding["txid"], MF.sale.funding["vout"], witness=MF.sale.cov.sell_witness()))
+    bad_mix.vin.append(TX.TxIn(mix_in["txid"], mix_in["vout"]))
+    bad_mix.vout.append(TX.TxOut(pay, 250 * COIN, MP.sale.terms.treasury_spk))  # 0: plain treasury
+    bad_mix.vout.append(TX.TxOut(pay, 1_000, buyer_chg_spk))                    # 1: non-token
+    bad_mix.vout.append(TX.TxOut(token, 2_000 * COIN, buyer_tok_spk))           # 2: all tokens
+    bad_mix.vout.append(TX.TxOut(pay, 1_000, buyer_chg_spk))                    # 3
+    bad_mix.vout.append(TX.TxOut(pay, 1_000, buyer_chg_spk))                    # 4
+    bad_mix.vout.append(TX.TxOut(pay, 1_000, MF.sale.terms.treasury_spk))       # 5: SHORT fee-sale treasury
+    bad_mix.vout.append(TX.TxOut(pay, 1_000, buyer_chg_spk))                    # 6: non-token
+    bad_mix.vout.append(TX.TxOut(pay, 10 * COIN, MF.sale.terms.fee_spk))        # 7: fee-sale fee
+    bad_mix.vout.append(TX.TxOut(pay, int(mix_in["value_atoms"]) - 260 * COIN - 6_000, buyer_chg_spk))
+    bad_mix.vout.append(TX.TxOut(pay, 1_000, b""))
+    bad_mix_s = w("signrawtransactionwithwallet", bad_mix.hex())
+    bad_mix_f = TX.set_witness(TX.set_witness(bad_mix_s["hex"], 0, MP.sale.cov.sell_witness()),
+                               1, MF.sale.cov.sell_witness())
+    ok_bad_mix, why_bad_mix = accept(bad_mix_f)
+    ok.ok(not ok_bad_mix, "sequentiad rejects mixed fee-free + fee-split tx that pays only one treasury", why_bad_mix)
+
+    # Paying BOTH disjoint treasury outputs (vout 0 AND vout 5) + vout 7 fee succeeds on chain!
+    good_mix = TX.Transaction()
+    good_mix.vin.append(TX.TxIn(MP.sale.funding["txid"], MP.sale.funding["vout"], witness=MP.sale.cov.sell_witness()))
+    good_mix.vin.append(TX.TxIn(MF.sale.funding["txid"], MF.sale.funding["vout"], witness=MF.sale.cov.sell_witness()))
+    good_mix.vin.append(TX.TxIn(mix_in["txid"], mix_in["vout"]))
+    good_mix.vout.append(TX.TxOut(pay, 250 * COIN, MP.sale.terms.treasury_spk))  # 0: plain treasury (2*0)
+    good_mix.vout.append(TX.TxOut(pay, 1_000, buyer_chg_spk))                    # 1: non-token (2*0+1)
+    good_mix.vout.append(TX.TxOut(token, 2_000 * COIN, buyer_tok_spk))           # 2: buyer tokens
+    good_mix.vout.append(TX.TxOut(pay, 1_000, buyer_chg_spk))                    # 3
+    good_mix.vout.append(TX.TxOut(pay, 1_000, buyer_chg_spk))                    # 4
+    good_mix.vout.append(TX.TxOut(pay, 240 * COIN, MF.sale.terms.treasury_spk))  # 5: fee-sale treasury (4*1+1)
+    good_mix.vout.append(TX.TxOut(pay, 1_000, buyer_chg_spk))                    # 6: non-token (4*1+2)
+    good_mix.vout.append(TX.TxOut(pay, 10 * COIN, MF.sale.terms.fee_spk))        # 7: fee-sale fee (4*1+3)
+    good_mix.vout.append(TX.TxOut(pay, int(mix_in["value_atoms"]) - 500 * COIN - 6_000, buyer_chg_spk))
+    good_mix.vout.append(TX.TxOut(pay, 2_000, b""))
+    good_mix_s = w("signrawtransactionwithwallet", good_mix.hex())
+    good_mix_f = TX.set_witness(TX.set_witness(good_mix_s["hex"], 0, MP.sale.cov.sell_witness()),
+                                1, MF.sale.cov.sell_witness())
+    ok_good_mix, why_good_mix = accept(good_mix_f)
+    ok.ok(ok_good_mix, "sequentiad accepts mixed fee-free + fee-split (at input 1) paying both disjoint outputs", why_good_mix)
+    w("sendrawtransaction", good_mix_f)
+    rig.mine()
+
+    # --- fee == 0 floor-rounding path on a real node ---
+    # 20 atoms at 1/1 = 20 PAY atoms; floor(20 * 400 / 10000) == 0 -> no fee output needed.
+    # Pay network fee in bitcoin so the 20-atom PAY treasury output is not subject to PAY dust.
+    tiny_terms = C.SaleTerms(token, pay, 1, 1, treasury_prog, 10, h + 600,
+                             K.xonly_pubkey(reclaim_sec).hex(), 1000,
+                             fee_bps=400, fee_prog=fee_prog, fee_ver=fee_ver)
+    tiny_sale = S.Sale("tinyfee", tiny_terms, issuer)
+    tiny_addr = ADDR.from_script_pubkey(tiny_sale.script_pubkey, "ert")
+    tiny_lock = w("sendtoaddress", address=tiny_addr, amount=1000 / COIN,
+                  assetlabel=token, fee_asset_label="bitcoin")
+    rig.mine()
+    tiny_raw = w("gettransaction", tiny_lock, False, True)["decoded"]
+    tiny_vout = next(o["n"] for o in tiny_raw["vout"]
+                     if o["scriptPubKey"]["hex"].lower() == tiny_sale.script_pubkey.lower())
+    tiny_sale.confirm_lock(tiny_lock, tiny_vout, tiny_sale.script_pubkey, 1000, token)
+    tiny_plan = tiny_sale.plan_buy("buyer", tier, token_atoms=20, height=node.chain_height())
+    ok.eq(tiny_plan.fee_atoms, 0, "tiny fee-split buy floors fee_atoms to 0")
+    tiny_pay_in = pay_input(1000)[0]
+    btc_in = next(u for u in w("listunspent", 1) if u["asset"] == n("dumpassetlabels")["bitcoin"]
+                  and not u.get("amountcommitment") and RPCMOD.to_atoms(u["amount"]) >= 10_000)
+    btc_asset = btc_in["asset"]
+    tiny_built = TX.build_buy(tiny_sale, tiny_plan, {
+        "token_script_pubkey": dest_spk(),
+        "change_script_pubkey": dest_spk(),
+        "inputs": [
+            tiny_pay_in,
+            {"txid": btc_in["txid"], "vout": btc_in["vout"], "asset": btc_asset,
+             "value_atoms": RPCMOD.to_atoms(btc_in["amount"])},
+        ],
+        "fee_atoms": 2_000,
+        "fee_asset": btc_asset,
+    }, hrp="ert")
+    tiny_signed = w("signrawtransactionwithwallet", tiny_built["unsigned_tx_hex"])
+    tiny_final = TX.set_witness(tiny_signed["hex"], 0, tiny_sale.cov.sell_witness())
+    ok_tiny, why_tiny = accept(tiny_final)
+    ok.ok(ok_tiny, "sequentiad accepts fee==0 floor-rounded spend with no fee output", why_tiny)
+    w("sendrawtransaction", tiny_final)
+    rig.mine()
+
 
 def main():
     binary = find_node()

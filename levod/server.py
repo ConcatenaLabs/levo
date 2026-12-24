@@ -321,6 +321,25 @@ class App:
             sys.stderr.write("<3>levod: LEVOD_LOCAL_RECEIVERS: %s. levod is not starting.\n"
                              % str(e).rstrip("."))
             raise SystemExit(ST.BAD_STATE_EXIT)
+        self.fee_bps = _setting("LEVOD_FEE_BPS", 0, int, least=0)
+        if self.fee_bps >= 10_000:
+            _refuse_setting("LEVOD_FEE_BPS", str(self.fee_bps), "between 0 and 9999 basis points")
+        self.fee_address = (os.environ.get("LEVOD_FEE_ADDRESS") or "").strip() or None
+        if self.fee_bps > 0:
+            if not self.fee_address:
+                _refuse_setting("LEVOD_FEE_ADDRESS", "",
+                                "a Sequentia address when LEVOD_FEE_BPS is non-zero")
+            # If LEVOD_HRP is unset and the node is not reachable yet at startup,
+            # defer exact HRP matching so levod does not exit 78 on a boot race;
+            # still validate address syntax, witness version, and curve point now.
+            expected_hrp = self.hrp if (self._hrp_env or self._chain is not None) else None
+            try:
+                fver, fprog = ADDR.witness_program(self.fee_address, expected_hrp)
+            except ValueError as e:
+                _refuse_setting("LEVOD_FEE_ADDRESS", self.fee_address, str(e))
+            if fver == 1 and M.C.EC.lift_x(int(fprog, 16)) is None:
+                _refuse_setting("LEVOD_FEE_ADDRESS", self.fee_address,
+                                "a valid taproot curve point")
         self.market = M.Platform(self.store, self.reader, self.rails, self.node,
                                  hrp=lambda: self.hrp, payment_asset=payment_asset,
                                  payment_label=payment_label,
@@ -330,6 +349,8 @@ class App:
                                  registry_url=self.registry_url,
                                  leaf_operator=self.leaf_operator,
                                  local_receivers=self.local_receivers,
+                                 fee_bps=self.fee_bps,
+                                 fee_address=self.fee_address,
                                  on_stale=lambda: self.watcher and self.watcher.nudge())
         self.board_cache = {}            # (version, height, query) -> (expires, body)
         watch_node = self.node.with_timeout(WATCHER_RPC_TIMEOUT) \
@@ -471,6 +492,8 @@ class App:
             # Whether this Levo follows takes from leaves, so a buyer paying
             # from leaves is attributed (leaves.py).
             "leaves": self.leaf_operator is not None,
+            "fee": ({"bps": self.fee_bps, "address": self.fee_address}
+                    if self.fee_bps > 0 and self.fee_address else None),
         }
 
     def tiers_note(self):

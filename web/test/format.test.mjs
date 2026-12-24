@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { amount, compact, toAtoms, atomsArg, closeLabel, closeIn, vestLabel, vestsAhead, isHeightClose, pricePerToken, treasurySpk, plain,
+import { amount, compact, toAtoms, atomsArg, bpsPercent, closeLabel, closeIn, vestLabel, vestsAhead, isHeightClose, pricePerToken, treasurySpk, feeSpk, splitPayment, plain,
          capitalise, big, prose, priceLabel, tierSays } from '../src/lib/format.js'
 import { xFor, yFor } from '../src/lib/beam.js'
 import { addressOf, encodeSegwit, scriptForAddress } from '../src/lib/bech32.js'
@@ -110,6 +110,23 @@ test('a close says the time of day, not just the date', () => {
 test('a version-0 treasury script says how long its program is', () => {
   assert.equal(treasurySpk({ treasury_prog: 'bb'.repeat(20), treasury_ver: 0 }), '0014' + 'bb'.repeat(20))
   assert.equal(treasurySpk({ treasury_prog: 'cc'.repeat(32), treasury_ver: 0 }), '0020' + 'cc'.repeat(32))
+})
+
+test('feeSpk, splitPayment, and bpsPercent match the covenant split rule', () => {
+  const terms = { fee_bps: 400, fee_prog: 'aa'.repeat(32), fee_ver: 1 }
+  assert.equal(feeSpk(terms), '5120' + 'aa'.repeat(32))
+  assert.equal(feeSpk({ fee_bps: 400, fee_prog: 'bb'.repeat(20), fee_ver: 0 }), '0014' + 'bb'.repeat(20))
+  assert.equal(feeSpk({ fee_bps: 0, fee_prog: 'aa'.repeat(32) }), '')
+  assert.equal(feeSpk(null), '')
+
+  assert.deepEqual(splitPayment('25000000000', terms), { treasury: 24000000000n, fee: 1000000000n })
+  assert.deepEqual(splitPayment('99', terms), { treasury: 96n, fee: 3n })
+  assert.deepEqual(splitPayment('24', terms), { treasury: 24n, fee: 0n })
+  assert.deepEqual(splitPayment('25000000000', { fee_bps: 0 }), { treasury: 25000000000n, fee: 0n })
+
+  assert.equal(bpsPercent(400), '4%')
+  assert.equal(bpsPercent(250), '2.5%')
+  assert.equal(bpsPercent(0), '0%')
 })
 
 test('plain drops the separators a command cannot take', () => {

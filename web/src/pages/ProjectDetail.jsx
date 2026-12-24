@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { api } from '../lib/api'
 import { useStore } from '../lib/store'
-import { amount, big, capitalise, closeIn, closeLabel, compact, positive, priceLabel, prose, shortHex, timeLabel, treasurySpk } from '../lib/format'
+import { amount, big, bpsPercent, capitalise, closeIn, closeLabel, compact, feeSpk, positive, priceLabel, prose, shortHex, timeLabel, treasurySpk } from '../lib/format'
 import { addressOf } from '../lib/bech32'
 import { Copy, Hex, Notice, usePageTitle, useReread } from '../components/ui'
 import SignIn from '../components/SignIn'
@@ -21,6 +21,8 @@ function Terms({ project, sale }) {
   const t = sale.terms
   const d = project.decimals ?? 8
   const treasuryAddr = addressOf(treasurySpk(t), config.hrp)
+  const feeAddr = Number(t.fee_bps) > 0 && t.fee_prog ? addressOf(feeSpk(t), config.hrp) : null
+  const vests = !!(t.lightning && t.lightning.vest_locktime)
   return (
     <table className="terms">
       <tbody>
@@ -53,6 +55,16 @@ function Terms({ project, sale }) {
             {Number(t.treasury_ver ?? 1) === 1 ? 'taproot' : 'version-0'} witness program{' '}
             {shortHex(t.treasury_prog, 10, 6)}
           </div></td></tr>
+        {feeAddr && (
+          <tr><th>Platform fee</th><td>{bpsPercent(t.fee_bps)} ({t.fee_bps} bps) <span className="dim">·</span>{' '}
+            <Hex value={feeAddr} href={explorer('address', feeAddr)} label="platform fee address" />
+            <div className="dim small prose">
+              {vests
+                ? <>recorded for Lightning settlement accounting; vesting sales have no direct on-chain sell leaf</>
+                : <>{Number(t.fee_ver ?? 1) === 1 ? 'taproot' : 'version-0'} witness program{' '}
+                    {shortHex(t.fee_prog, 10, 6)}; compiled into the covenant so each direct buy splits payment at consensus</>}
+            </div></td></tr>
+        )}
         <tr><th>Registered as</th>
           <td>
             {!project.registry || !project.registry.checked
@@ -620,6 +632,10 @@ export default function ProjectDetail() {
                       <tr><th>scriptPubKey</th><td><Hex value={project.verify.script_pubkey} label="scriptPubKey" /></td></tr>
                       <tr><th>Internal key</th>
                           <td className="prose">{prose(project.verify.internal_key)}</td></tr>
+                      {Array.isArray(project.verify.committed) && project.verify.committed.length > 0 && (
+                        <tr><th>Committed terms</th>
+                            <td className="mono small">{project.verify.committed.join(', ')}</td></tr>
+                      )}
                       {sale.funding && (
                         <tr><th>{emptied ? 'Last rested at' : positive(sale.sold_atoms) ? 'Resting at' : 'Locked at'}</th>
                             <td><Hex value={sale.funding.txid + ':' + sale.funding.vout} href={explorer('tx', sale.funding.txid)} label="outpoint" />

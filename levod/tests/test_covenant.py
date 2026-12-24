@@ -37,9 +37,14 @@ def test_golden_vectors(t):
         # The raw builders, which take WIRE-order asset ids. SaleTerms sits a
         # layer above and reverses display-form ids into these; that conversion
         # has its own test in test_tx.py.
-        sell = C.build_sell_leaf(bytes.fromhex(v["token"]), bytes.fromhex(v["payment"]),
-                                 v["rate_num"], v["rate_den"],
-                                 bytes.fromhex(v["treasury_prog"]), v["min_lot"])
+        sell = C.build_sell_leaf(
+            bytes.fromhex(v["token"]), bytes.fromhex(v["payment"]),
+            v["rate_num"], v["rate_den"],
+            bytes.fromhex(v["treasury_prog"]), v["min_lot"],
+            treasury_ver=int(v.get("treasury_ver", 1)),
+            fee_bps=int(v.get("fee_bps") or 0),
+            fee_prog=bytes.fromhex(v["fee_prog"]) if v.get("fee_prog") else None,
+            fee_ver=int(v.get("fee_ver", 1)))
         reclaim = C.build_reclaim_leaf(v["close_locktime"], bytes.fromhex(v["reclaim_x"]))
         tap = K.Taptree(C.NUMS, [("sell", sell), ("reclaim", reclaim)])
         t.eq(sell.hex(), v["expect"]["sell_leaf"], "%s sell leaf" % v["name"])

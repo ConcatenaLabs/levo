@@ -292,7 +292,10 @@ class LightningSale:
             self.sell_leaf = C.build_sell_leaf(
                 tw, C.asset_to_wire(sell_terms.payment_asset), sell_terms.price_num,
                 sell_terms.price_den, bytes.fromhex(sell_terms.treasury_prog),
-                sell_terms.min_lot, treasury_ver=sell_terms.treasury_ver)
+                sell_terms.min_lot, treasury_ver=sell_terms.treasury_ver,
+                fee_bps=sell_terms.fee_bps,
+                fee_prog=bytes.fromhex(sell_terms.fee_prog) if sell_terms.has_fee else None,
+                fee_ver=sell_terms.fee_ver)
             leaves.append(("sell", self.sell_leaf))
         leaves.append(("reclaim", self.reclaim_leaf))
         self.tree = Tree(leaves)

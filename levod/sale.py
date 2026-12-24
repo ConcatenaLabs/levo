@@ -689,15 +689,24 @@ class Sale:
                 self.by_txid[txid] = acct
             return
         self.allocations[acct] = self.allocations.get(acct, 0) + pay_atoms
+        sats = int(lot.get("sats") or 0)
         entry = {
             "txid": txid,
             "payment_hash": h,
             "token_atoms": tok_atoms,
             "payment_atoms": pay_atoms,
-            "sats": int(lot.get("sats") or 0),
+            "sats": sats,
             "at": int(time.time()),
             "verified": True,
         }
+        if self.terms.has_fee:
+            treasury_atoms, fee_atoms = self.terms.split_payment(pay_atoms)
+            entry["treasury_atoms"] = treasury_atoms
+            entry["fee_atoms"] = fee_atoms
+            if sats > 0:
+                treasury_sats, fee_sats = self.terms.split_payment(sats)
+                entry["treasury_sats"] = treasury_sats
+                entry["fee_sats"] = fee_sats
         if lot.get("distribution_id"):
             entry["distribution_id"] = lot["distribution_id"]
         self.purchases.setdefault(acct, []).append(entry)
@@ -711,10 +720,12 @@ class Sale:
                         for e in entries if e.get("txid")}
 
     def expect_remainder_at(self, txid, vout=1):
-        """A purchase was made with this transaction; if it left a remainder,
-        that remainder rests at its output 2k+1, which is 1 in Levo's layout.
-        The watcher checks the outpoint with the mempool included, so the sale
-        moves the moment the buy is broadcast."""
+        """A purchase or Lightning reservation was made with this transaction;
+        if it left a remainder, that remainder rests at remainder_vout(k) for
+        a direct SELL buy (2k+1 for fee-free sales, 4k+2 for fee-split sales)
+        or at 2k+1 for a Lightning RESERVE spend. The watcher checks the
+        outpoint with the mempool included, so the sale moves the moment the
+        transaction is broadcast."""
         if not txid:
             return
         cand = {"txid": str(txid).lower(), "vout": int(vout)}
@@ -752,9 +763,9 @@ class Sale:
             return
         kept = [b for b in self.builds if b.get("txid") != txid]
         self.builds = (kept + [entry])[-MAX_BUILDS:]
-        # And the watcher looks for its remainder at output 1 from now on,
-        # exactly as it does for a purchase recorded by hand.
-        self.expect_remainder_at(txid, 1)
+        # And the watcher looks for its remainder at the covenant's remainder
+        # output from now on, exactly as it does for a purchase recorded by hand.
+        self.expect_remainder_at(txid, self.terms.remainder_vout(0))
 
     def forget_build(self, txid):
         txid = str(txid or "").lower()
@@ -898,25 +909,29 @@ class BuyPlan:
         self.account = account
         self.token_atoms = token_atoms
         self.payment_atoms = payment_atoms
+        self.treasury_atoms, self.fee_atoms = sale.terms.split_payment(payment_atoms)
         self.remainder_atoms = remainder_atoms
         self.k = covenant_input_index
 
     def to_json(self):
         t = self.sale.terms
         outputs = [{
-            "index": 2 * self.k,
+            "index": t.treasury_vout(self.k),
             "role": "treasury payment",
             "asset": t.payment_asset,
-            "min_atoms": atoms_out(self.payment_atoms),
+            "min_atoms": atoms_out(self.treasury_atoms),
             "script_pubkey": t.treasury_spk.hex(),
             "why": "the sell leaf checks this output pays the project at least "
+                   "its share of the ceiling price for what you take"
+                   if t.has_fee else
+                   "the sell leaf checks this output pays the project at least "
                    "the ceiling price for what you take",
         }]
         if self.position is not None:
             return self._capped_json(outputs)
         if self.remainder_atoms:
             outputs.append({
-                "index": 2 * self.k + 1,
+                "index": t.remainder_vout(self.k),
                 "role": "unsold remainder, re-rested",
                 "asset": t.token_asset,
                 "exact_atoms": atoms_out(self.remainder_atoms),
@@ -924,7 +939,35 @@ class BuyPlan:
                 "why": "the leaf requires the remainder to return to the "
                        "identical covenant, so the sale keeps resting",
             })
-        return {
+        if self.fee_atoms > 0:
+            outputs.append({
+                "index": t.fee_vout(self.k),
+                "role": "platform fee",
+                "asset": t.payment_asset,
+                "min_atoms": atoms_out(self.fee_atoms),
+                "script_pubkey": t.fee_spk.hex(),
+                "why": "the sell leaf checks this output pays the platform fee "
+                       "collector its share of the purchase price",
+            })
+        if t.has_fee:
+            token_slot_note = (
+                "the tokens you bought; put them at any output the covenant does not "
+                "check (index %d, or index %d or later)"
+                % (4 * self.k, 4 * self.k + 4)
+            )
+            if not self.remainder_atoms and self.fee_atoms > 0:
+                token_slot_note += (
+                    "; on a full buy with a platform fee, output %d must be an explicit "
+                    "non-token output before the fee at output %d"
+                    % (t.remainder_vout(self.k), t.fee_vout(self.k))
+                )
+        else:
+            token_slot_note = (
+                "the tokens you bought; put them at any output the covenant does not "
+                "check (index %d or later)"
+                % (2 * self.k + 2)
+            )
+        out = {
             "sale": self.sale.project_id,
             "buyer": self.account,
             "token_atoms": atoms_out(self.token_atoms),
@@ -943,10 +986,14 @@ class BuyPlan:
             "your_tokens": {
                 "asset": t.token_asset,
                 "atoms": self.token_atoms,
-                "why": "the tokens you bought; put them at any output the "
-                       "covenant does not check (index 2 or later)",
+                "why": token_slot_note,
             },
         }
+        if t.has_fee:
+            out["treasury_atoms"] = atoms_out(self.treasury_atoms)
+            out["fee_atoms"] = atoms_out(self.fee_atoms)
+            out["fee_bps"] = t.fee_bps
+        return out
 
     def _capped_json(self, outputs):
         t = self.sale.terms

@@ -300,42 +300,62 @@ def build_buy(sale, plan, buyer, hrp="tb"):
                         for a, v in sorted(change.items())))
 
     fee_out = TxOut(fee_asset, fee_atoms, b"") if fee_atoms else None
-
-    # Output 2k: the treasury credit the covenant checks.
-    tx.vout.append(TxOut(terms.payment_asset, plan.payment_atoms,
-                         treasury_script_pubkey(terms)))
-
-    # Output 2k+1: the remainder, or -- on a full buy -- something the covenant
-    # will not mistake for one. If the token asset sat here on a full buy, the
-    # leaf would read the buyer's own tokens as an unsold remainder and require
-    # them to be sitting at the covenant address. So whatever goes here must
-    # not be the token: payment-asset change first, then a fee in another
-    # asset, and never token change or a token-denominated fee. It must also
-    # be explicit: the leaf inspects this output's asset, and a confidential
-    # asset aborts the script. Every output Levo builds is explicit.
     non_token_change = [a for a in sorted(change) if a != terms.token_asset]
-    if plan.remainder_atoms:
-        # A capped sale's rest goes to the address of its next state: the
-        # same covenant with only this buyer's running total raised.
-        rest_spk = (sale.cov.spk(sale.cov.after(plan.position, plan.token_atoms))
-                    if capped else sale.cov.script_pubkey)
-        tx.vout.append(TxOut(terms.token_asset, plan.remainder_atoms, rest_spk))
-    elif non_token_change:
-        asset = non_token_change[0]
-        tx.vout.append(TxOut(asset, change.pop(asset), change_spk))
-    elif fee_out is not None and fee_asset != terms.token_asset:
-        tx.vout.append(fee_out)
-        fee_out = None
-    else:
-        raise BuildError(
-            "a full buy needs a second output that is not the sale token, so "
-            "the covenant does not read your tokens as an unsold remainder. "
-            "Supply a change_script_pubkey with payment-asset change, or pay "
-            "the fee in an asset other than the sale token.")
-
-    # The buyer's tokens, at index 2 or later, where the covenant does not look.
     plan.token_spk = token_spk
-    tx.vout.append(TxOut(terms.token_asset, plan.token_atoms, token_spk))
+
+    if terms.has_fee:
+        # Fee-split covenant (k = 0, stride 4):
+        #   output 0 (4k+0): buyer's tokens (unchecked slot)
+        #   output 1 (4k+1): treasury credit (ODD)
+        #   output 2 (4k+2): remainder, or non-token change/network fee on full buy (EVEN)
+        #   output 3 (4k+3): platform fee when fee_atoms > 0 (ODD)
+        tx.vout.append(TxOut(terms.token_asset, plan.token_atoms, token_spk))
+        tx.vout.append(TxOut(terms.payment_asset, plan.treasury_atoms,
+                             treasury_script_pubkey(terms)))
+        if plan.remainder_atoms:
+            tx.vout.append(TxOut(terms.token_asset, plan.remainder_atoms,
+                                 sale.cov.script_pubkey))
+        elif non_token_change:
+            asset = non_token_change[0]
+            tx.vout.append(TxOut(asset, change.pop(asset), change_spk))
+        elif fee_out is not None and fee_asset != terms.token_asset:
+            tx.vout.append(fee_out)
+            fee_out = None
+        elif plan.fee_atoms > 0 or change or fee_out is not None:
+            raise BuildError(
+                "a full buy needs a non-token output at output 2 so the "
+                "covenant does not read a token output as an unsold remainder "
+                "(or shift the platform fee out of output 3). Supply "
+                "change_script_pubkey with payment-asset change, or pay the "
+                "network fee in an asset other than the sale token.")
+        if plan.fee_atoms > 0:
+            tx.vout.append(TxOut(terms.payment_asset, plan.fee_atoms, terms.fee_spk))
+    else:
+        # Fee-free / capped covenant (k = 0, stride 2):
+        #   output 0 (2k):   treasury credit (EVEN)
+        #   output 1 (2k+1): remainder, or non-token change/network fee on full buy (ODD)
+        #   output 2+:       buyer's tokens, change, network fee
+        tx.vout.append(TxOut(terms.payment_asset, plan.treasury_atoms,
+                             treasury_script_pubkey(terms)))
+        if plan.remainder_atoms:
+            # A capped sale's rest goes to the address of its next state: the
+            # same covenant with only this buyer's running total raised.
+            rest_spk = (sale.cov.spk(sale.cov.after(plan.position, plan.token_atoms))
+                        if capped else sale.cov.script_pubkey)
+            tx.vout.append(TxOut(terms.token_asset, plan.remainder_atoms, rest_spk))
+        elif non_token_change:
+            asset = non_token_change[0]
+            tx.vout.append(TxOut(asset, change.pop(asset), change_spk))
+        elif fee_out is not None and fee_asset != terms.token_asset:
+            tx.vout.append(fee_out)
+            fee_out = None
+        else:
+            raise BuildError(
+                "a full buy needs a second output that is not the sale token, so "
+                "the covenant does not read your tokens as an unsold remainder. "
+                "Supply a change_script_pubkey with payment-asset change, or pay "
+                "the fee in an asset other than the sale token.")
+        tx.vout.append(TxOut(terms.token_asset, plan.token_atoms, token_spk))
 
     for asset in sorted(change):
         tx.vout.append(TxOut(asset, change[asset], change_spk))
@@ -398,10 +418,13 @@ def _capped_witness_bytes():
 
 
 def _role(n, o, sale, plan):
-    if n == 0:
+    if n == sale.terms.treasury_vout(0):
         return "treasury credit, checked by the covenant"
-    if n == 1 and plan.remainder_atoms:
+    if n == sale.terms.remainder_vout(0) and plan.remainder_atoms:
         return "unsold remainder, re-rested at the sale address"
+    if sale.terms.has_fee and n == sale.terms.fee_vout(0) and plan.fee_atoms > 0 \
+            and o.script_pubkey == sale.terms.fee_spk:
+        return "platform fee, checked by the covenant"
     if o.is_fee:
         return "network fee"
     if o.asset == sale.terms.token_asset and o.atoms == plan.token_atoms \

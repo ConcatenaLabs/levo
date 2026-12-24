@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { api } from '../lib/api'
 import { useStore } from '../lib/store'
-import { amount, atomsArg, capitalise, toAtoms } from '../lib/format'
+import { amount, atomsArg, bpsPercent, capitalise, toAtoms } from '../lib/format'
 import { Notice, usePageTitle } from '../components/ui'
 import SignIn from '../components/SignIn'
 import Beam from '../components/Beam'
@@ -317,6 +317,14 @@ export default function Launch() {
           </div>
         </div>
 
+        {config.fee && config.fee.bps > 0 && (
+          <Notice style={{ marginBottom: '1rem' }}>
+            <strong>Platform commission: {bpsPercent(config.fee.bps)} ({config.fee.bps} bps).</strong>{' '}
+            Every new direct sale on this Levo commits a {bpsPercent(config.fee.bps)} commission into
+            its covenant, routing floor(payment × {config.fee.bps} / 10000) to{' '}
+            <span className="mono">{config.fee.address}</span> and the rest to your treasury at consensus.
+          </Notice>
+        )}
         {error && <Notice kind="bad" style={{ marginBottom: '1rem' }}>{error}</Notice>}
         <button className="btn btn-primary" aria-disabled={busy}>
           {busy ? 'Deriving the sale address…' : 'Derive the sale address'}

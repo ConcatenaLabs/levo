@@ -41,6 +41,13 @@ CASES = [
          token="01" * 32, payment="02" * 32,
          rate_num=1, rate_den=1, treasury_prog="00" * 32,
          min_lot=1, close_locktime=1, reclaim_x="ff" * 32),
+    # A 4% (400 bps) fee-split sale using the stride-4 odd-slot payment layout.
+    dict(name="usdx-fee-split",
+         token="cc" * 32,
+         payment="2a515539da5e6a60caa7766ecd65bac0c10d15717ddd2088844ba58f4d04b9de",
+         rate_num=25, rate_den=100, treasury_prog="11" * 32,
+         min_lot=100000, close_locktime=1000000, reclaim_x="22" * 32,
+         fee_bps=400, fee_prog="55" * 32, fee_ver=1),
 ]
 
 
@@ -48,23 +55,34 @@ def build(cases=CASES):
     out = {"note": "Frozen sale-covenant bytes. See tools/gen_vectors.py.",
            "cases": []}
     for c in cases:
+        fee_bps = int(c.get("fee_bps") or 0)
+        fee_prog = bytes.fromhex(c["fee_prog"]) if c.get("fee_prog") else None
+        fee_ver = int(c.get("fee_ver", 1))
+        treasury_ver = int(c.get("treasury_ver", 1))
         sell = L.build_sell_leaf(bytes.fromhex(c["token"]), bytes.fromhex(c["payment"]),
                                  c["rate_num"], c["rate_den"],
-                                 bytes.fromhex(c["treasury_prog"]), c["min_lot"])
+                                 bytes.fromhex(c["treasury_prog"]), c["min_lot"],
+                                 treasury_ver=treasury_ver,
+                                 fee_bps=fee_bps, fee_prog=fee_prog, fee_ver=fee_ver)
         reclaim = L.build_reclaim_leaf(c["close_locktime"], bytes.fromhex(c["reclaim_x"]))
         tap = K.Taptree(K.NUMS, [("sell", sell), ("reclaim", reclaim)])
-        out["cases"].append({
+        entry = {
             "name": c["name"],
             "token": c["token"], "payment": c["payment"],
             "rate_num": c["rate_num"], "rate_den": c["rate_den"],
             "treasury_prog": c["treasury_prog"], "min_lot": c["min_lot"],
             "close_locktime": c["close_locktime"], "reclaim_x": c["reclaim_x"],
-            "expect": {
-                "sell_leaf": sell.hex(),
-                "reclaim_leaf": reclaim.hex(),
-                "spk": tap.script_pubkey.hex(),
-            },
-        })
+        }
+        if fee_bps > 0:
+            entry["fee_bps"] = fee_bps
+            entry["fee_prog"] = c["fee_prog"]
+            entry["fee_ver"] = fee_ver
+        entry["expect"] = {
+            "sell_leaf": sell.hex(),
+            "reclaim_leaf": reclaim.hex(),
+            "spk": tap.script_pubkey.hex(),
+        }
+        out["cases"].append(entry)
     return out
 
 

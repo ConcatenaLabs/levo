@@ -3,9 +3,10 @@ import { api } from '../lib/api'
 import { hasProvider, getUtxos, getAddress, broadcastHex, signPset, broadcastPset,
          supportsPset, friendly } from '../lib/wallet'
 import { useStore } from '../lib/store'
-import { amount, atomsArg, big, capitalise, plain, positive, shortHex, timeLabel, toAtoms, treasurySpk } from '../lib/format'
+import { amount, atomsArg, big, bpsPercent, capitalise, feeSpk, plain, positive, shortHex, splitPayment, timeLabel, toAtoms } from '../lib/format'
 import { outputsOf } from '../lib/eltx'
-import { scriptForAddress } from '../lib/bech32'
+import { addressOf } from '../lib/bech32'
+import { buyDisagreements } from '../lib/buycheck'
 import { Copy, Hex, Notice } from './ui'
 import SignIn from './SignIn'
 import CappedBuy from './CappedBuy'
@@ -30,67 +31,8 @@ function clearDraft(slug) {
   try { sessionStorage.removeItem(draftKey(slug)) } catch { /* private mode */ }
 }
 
-// What a built transaction has to agree with before it is worth signing. It
-// catches a plan that moved under the buyer -- another purchase landing
-// between pricing and building -- and any disagreement between what this page
-// showed and what it is about to hand to a wallet.
-// What is wrong with the transaction levod built, read from the transaction.
-//
-// Everything here used to be checked against `built.outputs` -- levod's own
-// description of what it had made -- compared with `plan`, levod's own quote.
-// One server's word on both sides of a comparison proves nothing, and this is
-// the page that tells the reader they need not take Levo's word for anything.
-// So the bytes it is about to sign are decoded, and the covenant's own rule is
-// checked against them: output 0 pays the treasury the terms name, output 1
-// re-rests the remainder at the sale address the terms derive, and what is
-// left for the buyer is what was priced and goes where the buyer asked.
-function disagreements(built, plan, sale, project, funding, hrp) {
-  const out = []
-  const d = project.decimals ?? 8
-  const treasury = treasurySpk(sale.terms)
-  let outputs
-  try {
-    outputs = outputsOf(built.unsigned_tx_hex).map((o) => ({
-      index: o.index, asset: o.asset, atoms: o.atoms,
-      script_pubkey: o.script, isFee: o.isFee,
-    }))
-  } catch (e) {
-    return ['this transaction cannot be read: ' + (e.message || e) +
-            '. Do not sign it.']
-  }
-  const pay = outputs[0]
-  if (!pay || pay.script_pubkey !== treasury) {
-    out.push('the first output does not pay the treasury named in the terms')
-  } else if (pay.asset !== sale.terms.payment_asset) {
-    out.push('the treasury would be paid in an asset that is not the sale\'s')
-  } else if (pay.atoms !== big(plan.payment_atoms)) {
-    out.push('the treasury would be paid an amount the quote did not say')
-  }
-  // The remainder, when there is one, has to go back to the same address: that
-  // is what keeps the sale a sale rather than a one-time sweep.
-  if (big(plan.remainder_atoms) > 0n) {
-    const rest = outputs[1]
-    if (!rest || rest.script_pubkey !== sale.script_pubkey) {
-      out.push('the unsold remainder would not go back to the sale address')
-    } else if (rest.asset !== sale.terms.token_asset ||
-               rest.atoms !== big(plan.remainder_atoms)) {
-      out.push('the remainder left at the sale address is not what was priced')
-    }
-  }
-  const wanted = (funding && funding.token_addr && funding.token_addr.trim())
-    ? scriptForAddress(funding.token_addr.trim(), hrp || 'tb')
-    : null
-  const mine = outputs
-    .filter((x) => x.asset === sale.terms.token_asset && x.index >= 2 &&
-                   (!wanted || x.script_pubkey === wanted))
-    .reduce((n, x) => n + x.atoms, 0n)
-  if (mine !== big(plan.token_atoms)) {
-    out.push('the tokens it sends you are not the ' + amount(plan.token_atoms, d) + ' ' +
-             project.ticker + ' that was priced' +
-             (wanted ? ', at the address you gave' : ''))
-  }
-  return out
-}
+// Independent pre-signing check lives in ../lib/buycheck.js so tests exercise
+// the exact same verification logic on raw Elements transaction bytes.
 
 // Buying happens in three moves, and the interface shows all three because the
 // buyer is the one who signs.
@@ -286,7 +228,7 @@ export default function BuyFlow({ project, tier, onSettled }) {
           fee_atoms: Number(feeAtoms),
         },
       })
-      const wrong = disagreements(b, plan, sale, project, funding, hrp)
+      const wrong = buyDisagreements(b, plan, sale, project, funding, hrp)
       setMismatch(wrong.length ? wrong : null)
       setBuilt(b)
     } catch (e) { fail(e) } finally { setBusy(false) }
@@ -461,6 +403,20 @@ export default function BuyFlow({ project, tier, onSettled }) {
               <div className="kv"><span>You pay</span><b>{amount(plan.payment_atoms, payment.decimals)} {label}</b>
                 <span className="dim small">{money(plan.payment_atoms, payment.asset, payment)}</span></div>
             )}
+            {Number(sale.terms.fee_bps) > 0 && sale.terms.fee_prog && (() => {
+              const split = splitPayment(plan.payment_atoms, sale.terms)
+              const feeAddr = addressOf(feeSpk(sale.terms), hrp)
+              return (
+                <>
+                  <div className="kv"><span>To project treasury</span><b>{amount(split.treasury, payment.decimals)} {label}</b></div>
+                  <div className="kv">
+                    <span>Platform fee ({bpsPercent(sale.terms.fee_bps)})</span>
+                    <b>{amount(split.fee, payment.decimals)} {label}</b>
+                    {feeAddr && <span className="dim small mono">{shortHex(feeAddr, 10, 6)}</span>}
+                  </div>
+                </>
+              )
+            })()}
             <div className="kv"><span>Left in the sale after this buy</span><b>{amount(plan.remainder_atoms, decimals)} {project.ticker}</b></div>
             <div className="kv">
               <span>Your cap in this sale</span>
