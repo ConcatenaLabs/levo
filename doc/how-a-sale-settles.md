@@ -12,7 +12,9 @@ consequence of it.
 
 A buy spends the sale covenant and, in the same transaction, pays the project
 and hands the buyer their tokens. Its shape is not a convention Levo chose --
-the sell leaf reads specific output positions, so the layout IS the contract:
+the sell leaf reads specific output positions, so the layout IS the contract.
+
+For a fee-free (or capped) sale (`fee_bps == 0`, stride 2):
 
 | Output | What | Checked by the covenant |
 |---|---|---|
@@ -20,16 +22,30 @@ the sell leaf reads specific output positions, so the layout IS the contract:
 | `2k+1` | the unsold remainder | must be the token asset at the IDENTICAL sale address, and at least `min_lot` |
 | anywhere else | the buyer's tokens, change, the fee | no |
 
+When a deployment configures a launchpad fee split (`fee_bps > 0`, stride 4),
+`required = ceil(n × num / den)` is split with floor rounding into
+`fee = floor(required × fee_bps / 10000)` and `treasury = required - fee`:
+
+| Output | What | Checked by the covenant |
+|---|---|---|
+| `4k+0` | unchecked (Levo puts buyer's tokens here) | no |
+| `4k+1` | the treasury credit | asset, treasury scriptPubKey, and at least `required - fee` |
+| `4k+2` | the unsold remainder | must be the token asset at the IDENTICAL sale address, and at least `min_lot` |
+| `4k+3` | the platform fee (when `fee > 0`) | asset, fee collector scriptPubKey, and at least `fee` |
+| `4k+4` and later | buyer's tokens (if not at `4k+0`), change, network fee | no |
+
 `k` is the covenant's own input index, taken from `OP_PUSHCURRENTINPUTINDEX`.
 Deriving it per input rather than fixing it is what stops two covenants in one
-transaction from pointing at a single shared payment: input 0 credits output 0,
-input 1 credits output 2, and one payment can never settle two sales.
+transaction from pointing at a single shared payment: fee-free/capped sales
+check even payment slots (`2a`) while fee-split sales check strictly odd
+payment slots (`4k+1`, `4k+3`), so two covenants (fee-free or fee-split) can
+never share a payment output in the same transaction.
 
 Levo puts the covenant at input 0 in every purchase it builds, so `k` is 0
 there. Anyone else may put it elsewhere, and the watcher reads a purchase at
 whatever `k` it spends the sale: a purchase recorded by hand names its input
-(`confirm`'s `input`), and the treasury credit is read at `2k` and the
-remainder at `2k+1`.
+(`confirm`'s `input`), and the treasury credit, remainder, and optional fee
+output are read at the indices for that `k`.
 
 ## Many buyers in one spend: a round that buys from leaves
 
@@ -77,15 +93,19 @@ not.
 ## The trap in a full buy
 
 On a full buy there is no remainder, and the covenant decides whether one exists
-by asking whether output `2k+1` carries the token asset. If the buyer's own
-tokens sat there, the leaf would read them as an unsold remainder and demand
-they be sitting at the sale address instead.
+by asking whether its remainder slot (`2k+1` on a fee-free sale, or `4k+2` on a
+fee-split sale) carries the token asset. If the buyer's own tokens sat there,
+the leaf would read them as an unsold remainder and demand they be sitting at
+the sale address instead.
 
-So on a full buy, output 1 must be an explicit output that is not the sale
-token: payment-asset change, or a fee in another asset. A fee paid in the sale
-token cannot take that slot either. `build_buy` enforces all of it, and refuses
-a full buy that has nothing to put there rather than producing a transaction
-the chain will reject.
+So on a full buy, the remainder slot (output 1 on a fee-free sale, output 2 on
+a fee-split sale at `k = 0`) must either be absent -- which is only possible
+when no later outputs exist -- or be an explicit output that is not the sale
+token: payment-asset change, or a network fee in another asset. On a full buy
+with a non-zero platform fee at output `4k+3`, output `4k+2` must exist and be
+an explicit non-token output. A fee paid in the sale token cannot take that slot
+either. `build_buy` enforces all of it, and refuses a full buy that has nothing
+valid to put there rather than producing a transaction the chain will reject.
 
 ## What has to be explicit
 
@@ -99,9 +119,9 @@ That has three consequences worth stating plainly, because each costs money:
   The transaction builds, signs, and is rejected at relay with
   `bad-txns-in-ne-out`, which explains nothing. levod looks each input up on the
   node and refuses a confidential one with a reason.
-- **Output 1 must be explicit.** The leaf inspects that output's asset, and a
-  confidential asset aborts the script. Confidential outputs at index 2 or
-  later are ignored. Every output Levo builds is explicit.
+- **The remainder slot must be explicit.** The leaf inspects output `2k+1` (or
+  `4k+2` on a fee-split sale) when present, and a confidential asset aborts the
+  script. Unchecked outputs are ignored. Every output Levo builds is explicit.
 - **A project must lock into an unblinded output.** Tokens locked into a
   confidential output can never be sold: the sell leaf cannot read them. The
   reclaim leaf reads nothing, so the project could still take them back after
@@ -188,9 +208,12 @@ accept.
 
 ## If Levo goes away
 
-A sale is a covenant on a public chain; Levo is a place that shows it. Nothing
-in either leaf mentions Levo, so a platform that is gone -- its state file lost,
-its server retired -- takes nothing with it except its own record.
+A sale is a covenant on a public chain; Levo is a place that shows it. In a
+fee-free sale neither leaf mentions Levo, and even when a platform fee split is
+configured the collector address and rate are fixed constants compiled into
+`SELL` while `RECLAIM` remains solely under the project's key. A platform that
+is gone -- its state file lost, its server retired -- takes nothing with it
+except its own record.
 
 What the project needs is the terms the address was made of: the leaves are
 compiled from them, and the control block that proves the reclaim leaf belongs
@@ -222,8 +245,10 @@ gone. It ends a sale only after two silent polls with a new block between them,
 because a remainder in the mempool is invisible to the confirmed-set scan until
 a block carries it. The one exception is positive evidence of the same thing: a
 purchase recorded through Levo whose transaction the node has, which spends the
-outpoint the sale rests at and whose output 1 was never a remainder, is a full
-buy, and the sale is sold out the moment it is seen rather than a block later.
+outpoint the sale rests at and whose remainder slot (`2k+1`, or `4k+2` on a
+fee-split sale; and `2k+1` for a Lightning reservation) was never a remainder,
+is a full buy, and the sale is sold out the moment it is seen rather than a
+block later.
 
 In the steady state none of that costs a scan: every sale is where it was, its
 own outpoint answers, and the UTXO set is walked only for a sale whose outpoint

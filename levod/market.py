@@ -87,6 +87,7 @@ OUTPUTS_LOOKED_AT = 4
 # treasury credit, the remainder, the buyer's tokens, change and the fee) and
 # for a reclaim, rounded up so an advised fee is never under the relay floor.
 BUY_BASE_VSIZE = 490
+BUY_FEE_SPLIT_BASE_VSIZE = 720
 RECLAIM_BASE_VSIZE = 300
 PER_INPUT_VSIZE = 70
 
@@ -717,7 +718,8 @@ class Platform:
                  ssl_context=None, unpaid_grace_seconds=UNREACHABLE_UNPAID_GRACE,
                  watcher_receiver_timeout=WATCHER_RECEIVER_TIMEOUT,
                  watcher_sale_lot_budget=WATCHER_SALE_LOT_BUDGET,
-                 watcher_total_lot_budget=WATCHER_TOTAL_LOT_BUDGET):
+                 watcher_total_lot_budget=WATCHER_TOTAL_LOT_BUDGET,
+                 fee_bps=0, fee_address=None):
         self.store = store
         self.stake = stake_reader
         self.rails = rails
@@ -726,6 +728,12 @@ class Platform:
         # whose node was down at startup does not know its chain yet, and the
         # answer must not be frozen at that moment.
         self._hrp = hrp
+        self.fee_bps = int(fee_bps or 0)
+        if not 0 <= self.fee_bps < C.FEE_BPS_DENOM:
+            raise ValueError("fee_bps must be between 0 and %d" % (C.FEE_BPS_DENOM - 1))
+        self.fee_address = (str(fee_address).strip() if fee_address else None) or None
+        if self.fee_bps > 0 and not self.fee_address:
+            raise ValueError("fee_address is required when fee_bps is non-zero")
         self.payment_asset = (payment_asset or (rails.payment_asset if rails else None)
                               or DEFAULT_PAYMENT_ASSET).lower()
         self.payment_label = payment_label or (rails.payment_label if rails else None) or "USDX"
@@ -1125,6 +1133,26 @@ class Platform:
                 terms_json["price_num"], terms_json["price_den"] = C.canonical_price(*submitted)
             except (TypeError, ValueError) as e:
                 raise PlatformError("price: %s" % e)
+        # Platform launchpad commission: when configured on this deployment
+        # (LEVOD_FEE_BPS > 0 and LEVOD_FEE_ADDRESS set), commit the fee split
+        # into every new ordinary/Lightning sale covenant so the chain itself
+        # routes the commission to the collector and the rest to the treasury.
+        # When platform fees are disabled, refuse lister-supplied fee parameters.
+        if self.fee_bps > 0 and self.fee_address and terms_json.get("allocations") is None:
+            try:
+                fver, fprog = ADDR.witness_program(self.fee_address, self.hrp)
+            except ValueError as e:
+                raise PlatformError("platform fee address: %s" % e)
+            terms_json["fee_bps"] = self.fee_bps
+            terms_json["fee_prog"] = fprog
+            terms_json["fee_ver"] = fver
+        else:
+            supplied_fee_bps = terms_json.get("fee_bps")
+            if (supplied_fee_bps is not None and str(supplied_fee_bps).strip() not in ("", "0")) \
+                    or terms_json.get("fee_prog") is not None:
+                if terms_json.get("allocations") is not None:
+                    raise PlatformError("a capped sale does not support a platform fee split")
+                raise PlatformError("platform fee terms cannot be set by a listing when deployment fees are disabled")
         try:
             terms = C.SaleTerms.from_json(terms_json)
         except ValueError as e:
@@ -1140,6 +1168,10 @@ class Platform:
                 "that taproot treasury is not a point on the curve, so anything "
                 "paid to it could never be spent. Give treasury_address and let "
                 "Levo take the program from it")
+        if terms.has_fee and terms.fee_ver == 1 and \
+                C.EC.lift_x(int(terms.fee_prog, 16)) is None:
+            raise PlatformError(
+                "the platform fee collector taproot program is not a point on the curve")
         # A sale that has already closed can never be bought, only reclaimed, so
         # listing one is always a mistake. The close is an absolute locktime:
         # below 500000000 it is a HEIGHT and above it a unix time, and both need
@@ -1164,12 +1196,23 @@ class Platform:
         # clear the node's dust rule. A sale whose SMALLEST purchase pays less
         # than that is a sale no one can ever buy from: every purchase it
         # allows is refused by every node it is offered to.
+        vests = bool(terms.lightning is not None and terms.lightning.vest_locktime)
         floor = self.dust_atoms(terms.payment_asset,
                                 spk_len=len(terms.treasury_prog) // 2 + 2)
         if floor:
-            least = terms.cost_for(terms.min_lot)
-            if least < floor:
-                need = -(-floor * terms.price_den // terms.price_num)
+            least_total = terms.cost_for(terms.min_lot)
+            if terms.has_fee and not vests:
+                least_treasury, least_fee = terms.split_payment(least_total)
+            else:
+                least_treasury, least_fee = least_total, 0
+            if least_treasury < floor:
+                # Account for the platform fee cut so the suggested minimum lot
+                # actually clears the treasury dust floor after splitting.
+                keep_bps = C.FEE_BPS_DENOM - (terms.fee_bps if (terms.has_fee and not vests) else 0)
+                need_pay = -(-floor * C.FEE_BPS_DENOM // keep_bps)
+                while (terms.split_payment(need_pay)[0] if (terms.has_fee and not vests) else need_pay) < floor:
+                    need_pay += 1
+                need = -(-need_pay * terms.price_den // terms.price_num)
                 raise PlatformError(
                     "the smallest purchase this sale allows pays %d atoms to "
                     "the treasury, and a node will not relay an output that "
@@ -1177,7 +1220,21 @@ class Platform:
                     "for every buyer who does not name another. The floor is "
                     "%d atoms. Raise the price, or raise the minimum purchase "
                     "to at least %d atoms of the token"
-                    % (least, floor, need))
+                    % (least_treasury, floor, need))
+            if terms.has_fee and not vests and least_fee > 0:
+                fee_floor = self.dust_atoms(terms.payment_asset,
+                                            spk_len=len(terms.fee_prog) // 2 + 2)
+                if fee_floor and least_fee < fee_floor:
+                    need_pay = -(-fee_floor * C.FEE_BPS_DENOM // terms.fee_bps)
+                    while terms.split_payment(need_pay)[1] < fee_floor:
+                        need_pay += 1
+                    need = -(-need_pay * terms.price_den // terms.price_num)
+                    raise PlatformError(
+                        "the smallest purchase this sale allows pays %d atoms "
+                        "to the platform fee collector, below the relay dust "
+                        "floor of %d atoms. Raise the price, or raise the "
+                        "minimum purchase to at least %d atoms of the token"
+                        % (least_fee, fee_floor, need))
         sale = self._make_sale(p, terms)
         # Identical terms derive an identical covenant address, and the address
         # is the whole of what a lock is proven against. Two listings sharing
@@ -1476,7 +1533,12 @@ class Platform:
         """
         asset = (fee_asset or sale.terms.payment_asset).lower()
         if vsize is None:
-            base = RECLAIM_BASE_VSIZE if kind == "reclaim" else BUY_BASE_VSIZE
+            if kind == "reclaim":
+                base = RECLAIM_BASE_VSIZE
+            elif sale.terms.has_fee:
+                base = BUY_FEE_SPLIT_BASE_VSIZE
+            else:
+                base = BUY_BASE_VSIZE
             vsize = base + PER_INPUT_VSIZE * max(1, int(n_inputs))
             if kind == "buy" and getattr(sale, "capped", False):
                 # The capped sale's witness: its program, its proof and the
@@ -2036,13 +2098,23 @@ class Platform:
         floor = self.dust_atoms(p.sale.terms.payment_asset,
                                 spk_len=self._treasury_spk_len(p.sale.terms)) \
             if fee_asset == p.sale.terms.payment_asset else None
-        if floor and plan.payment_atoms < floor:
+        if floor and plan.treasury_atoms < floor:
             raise PlatformError(
                 "this purchase pays %s to the treasury, and a node will not "
                 "relay an output that small in the asset the fee is paid in. "
                 "Buy a larger lot -- %s is the least that will move -- or pay "
                 "the fee in another asset"
-                % (p.sale.payment(plan.payment_atoms), p.sale.payment(floor)))
+                % (p.sale.payment(plan.treasury_atoms), p.sale.payment(floor)))
+        vests = bool(p.sale.terms.lightning is not None and p.sale.terms.lightning.vest_locktime)
+        if p.sale.terms.has_fee and not vests and plan.fee_atoms > 0 and fee_asset == p.sale.terms.payment_asset:
+            fee_floor = self.dust_atoms(p.sale.terms.payment_asset,
+                                        spk_len=len(p.sale.terms.fee_prog) // 2 + 2)
+            if fee_floor and plan.fee_atoms < fee_floor:
+                raise PlatformError(
+                    "this purchase pays %s to the platform fee collector, below "
+                    "the relay dust floor of %s. Buy a larger lot or pay the "
+                    "network fee in another asset"
+                    % (p.sale.payment(plan.fee_atoms), p.sale.payment(fee_floor)))
         built = TX.build_buy(p.sale, plan, buyer, hrp=self.hrp)
         capped = None
         if p.sale.capped:
@@ -2057,6 +2129,10 @@ class Platform:
         self.save()
         built["token_atoms"] = plan.token_atoms
         built["payment_atoms"] = plan.payment_atoms
+        if p.sale.terms.has_fee:
+            built["treasury_atoms"] = plan.treasury_atoms
+            built["fee_atoms"] = plan.fee_atoms
+            built["fee_bps"] = p.sale.terms.fee_bps
         built["remainder_atoms"] = plan.remainder_atoms
         built["fee"] = self.fee_advice(p.sale, n_inputs=len(buyer["inputs"]),
                                        fee_asset=fee_asset,
@@ -2554,10 +2630,13 @@ class Platform:
                 k = -1
             if isinstance(input_index, bool) or k < 0 or k > 255:
                 raise PlatformError("input must be the index, 0 to 255, at which the purchase spends the sale")
+        treasury_idx = sale.terms.treasury_vout(k)
+        remainder_idx = sale.terms.remainder_vout(k)
+        fee_idx = sale.terms.fee_vout(k)
         verified = None
         if self.rpc is not None:
             try:
-                out = self.rpc.txout(txid, 2 * k)
+                out = self.rpc.txout(txid, treasury_idx)
             except Exception:
                 out = None
             if out is None and not self._node_has_seen(txid):
@@ -2581,17 +2660,27 @@ class Platform:
                 want = TX.treasury_script_pubkey(sale.terms).hex()
                 verified = (spk == want)
                 if verified:
-                    # The treasury credit IS the payment. Reading it from the
+                    # The treasury credit (plus the platform fee output when
+                    # fee split is enabled) IS the payment. Reading it from the
                     # chain rather than from the caller keeps the ledger, and
                     # every cap measured against it, equal to what was paid.
                     paid = _value_atoms(out)
                     if paid and (out.get("asset") or "").lower() == sale.terms.payment_asset:
+                        if sale.terms.has_fee and fee_idx is not None:
+                            try:
+                                fout = self.rpc.txout(txid, fee_idx)
+                            except Exception:
+                                fout = None
+                            if fout is not None:
+                                fspk = ((fout.get("scriptPubKey") or {}).get("hex") or "").lower()
+                                if fspk == sale.terms.fee_spk.hex() and (fout.get("asset") or "").lower() == sale.terms.payment_asset:
+                                    paid += _value_atoms(fout) or 0
                         payment_atoms = max(payment_atoms, paid)
                 if not verified:
                     raise PlatformError(
                         "transaction %s does not pay this sale's treasury at "
                         "output %d, so it is not a purchase of this sale with "
-                        "the sale at input %d" % (txid, 2 * k, k))
+                        "the sale at input %d" % (txid, treasury_idx, k))
 
         entry = sale.record_purchase(account, payment_atoms, token_atoms,
                                      txid=txid, verified=verified)
@@ -2599,10 +2688,10 @@ class Platform:
             entry["input"] = k
         # Recorded by hand or seen by the watcher, once is enough.
         sale.forget_build(txid)
-        # A partial buy re-rests the remainder at this transaction's output
-        # 2k+1. Telling the watcher where to look lets it see the remainder in
-        # the mempool, so the sale moves as soon as the buy is broadcast.
-        sale.expect_remainder_at(txid, 2 * k + 1)
+        # A partial buy re-rests the remainder at the covenant's remainder slot.
+        # Telling the watcher where to look lets it see the remainder in the
+        # mempool, so the sale moves as soon as the buy is broadcast.
+        sale.expect_remainder_at(txid, remainder_idx)
         return {
             "recorded": True,
             "purchase": entry,
@@ -3194,7 +3283,7 @@ class Platform:
                 "how": "rebuild the sale address from these terms and compare it "
                        "to the scriptPubKey of the funded output; they must be "
                        "identical",
-                "committed": list(C.COMMITTED_TERMS),
+                "committed": list(C.committed_terms(p.sale.terms)),
                 "published": list(C.PUBLISHED_TERMS),
                 "what_that_means": "the committed terms are compiled into the "
                                    "address, so changing any of them makes a "
@@ -3212,7 +3301,7 @@ class Platform:
                        "and the running totals shown, with the sequentia/capped-sale descriptor "
                        "(levod/capped_sale), and compare it to the scriptPubKey of the coin; "
                        "they must be identical",
-                "committed": list(C.COMMITTED_TERMS) + ["allocations"],
+                "committed": list(C.committed_terms(p.sale.terms)),
                 "published": list(C.PUBLISHED_TERMS),
                 "what_that_means": "the terms, every buyer's key and cap, and every buyer's "
                                    "running total are in the address, so a purchase past a cap, "

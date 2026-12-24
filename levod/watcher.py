@@ -1182,7 +1182,7 @@ class Watcher:
                 if not self._spends_funding(txid, sale):
                     continue
                 try:
-                    out = self.rpc.txout(txid, 2 * int(e.get("input") or 0))
+                    out = self.rpc.txout(txid, sale.terms.treasury_vout(int(e.get("input") or 0)))
                 except Exception:
                     continue
                 if not out:
@@ -1322,19 +1322,29 @@ class Watcher:
             raw = self.rpc.call("getrawtransaction", txid, True) or {}
         except Exception:
             return False
-        # The covenant at input k re-rests at 2k+1: k is 0 in a purchase Levo
-        # builds, anything in a round that fills several orders.
+        # The covenant at input k re-rests at remainder_vout(k) (2k+1 for
+        # fee-free sales, 4k+2 for fee-split sales). A Lightning sale also has
+        # a RESERVE leaf whose remainder always rests at 2k+1 even when the
+        # SELL leaf uses stride 4, so either slot holding the covenant's own
+        # script and token asset means a remainder was left behind.
         k = next((i for i, vin in enumerate(raw.get("vin") or [])
                   if vin.get("txid") == f["txid"] and int(vin.get("vout", -1)) == int(f["vout"])), None)
         if k is None:
             return False
         outs = raw.get("vout") or []
-        if len(outs) < 2 * k + 2:
-            return True
-        o = outs[2 * k + 1]
-        spk = ((o.get("scriptPubKey") or {}).get("hex") or "").lower()
-        asset = (o.get("asset") or "").lower()
-        return not (spk == sale.script_pubkey.lower() and asset == sale.terms.token_asset)
+        rem_slots = [sale.terms.remainder_vout(k)]
+        if sale.terms.lightning is not None:
+            ln_rem = 2 * k + 1
+            if ln_rem not in rem_slots:
+                rem_slots.append(ln_rem)
+        for rem_idx in rem_slots:
+            if rem_idx < len(outs):
+                o = outs[rem_idx]
+                spk = ((o.get("scriptPubKey") or {}).get("hex") or "").lower()
+                asset = (o.get("asset") or "").lower()
+                if spk == sale.script_pubkey.lower() and asset == sale.terms.token_asset:
+                    return False
+        return True
 
     def _mempool_spender(self, txid, vout):
         """(spending txid, its decoded outputs) for a mempool transaction that

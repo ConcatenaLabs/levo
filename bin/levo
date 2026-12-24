@@ -618,11 +618,15 @@ def cmd_verify(args):
                 print("MISMATCH: the funded output holds a different asset from the terms")
     else:
         print("funding        none published; the sale is a draft")
+    if terms.has_fee:
+        fee_addr = ADDR.from_script_pubkey(terms.fee_spk.hex(), hrp)
+        print("platform fee   %.2f%% (%d bps -> %s)"
+              % (terms.fee_bps / 100.0, terms.fee_bps, fee_addr))
     print("internal key   NUMS (no key path)")
     # The address is made of some of the terms and not others, and saying "these
     # terms" without that distinction claims the chain enforces an amount it
     # never sees.
-    print("committed      %s" % ", ".join(C.COMMITTED_TERMS))
+    print("committed      %s" % ", ".join(C.committed_terms(terms)))
     print("not committed  %s -- Levo checked the amount for sale against the"
           % ", ".join(C.PUBLISHED_TERMS))
     print("               chain when it accepted the lock; the covenant sells")
@@ -756,6 +760,13 @@ def cmd_create(args):
         print("note: the price was stored in lowest terms (%s/%s); verify against the "
               "published terms" % (r["project"]["sale"]["terms"]["price_num"],
                                    r["project"]["sale"]["terms"]["price_den"]))
+    t_out = (r["project"].get("sale") or {}).get("terms") or {}
+    if t_out.get("fee_bps") and t_out.get("fee_prog"):
+        hrp_out = lock["address"][:lock["address"].rfind("1")] if "1" in lock["address"] else "tb"
+        fee_addr = ADDR.encode_segwit(hrp_out, int(t_out.get("fee_ver", 1)),
+                                      bytes.fromhex(t_out["fee_prog"]))
+        print("platform fee: %.2f%% (%d bps -> %s)"
+              % (int(t_out["fee_bps"]) / 100.0, int(t_out["fee_bps"]), fee_addr))
 
 
 def _send_explicit(address, atoms_, asset, fee_asset):
@@ -900,11 +911,12 @@ def _check_before_signing(hexed, want, node_decode):
     asked. Nothing here trusts levod's own description of it.
 
     `signrawtransactionwithwallet` signs every input the wallet owns wherever
-    the outputs go, and the sell leaf constrains only outputs 0 and 1 -- so a
-    transaction that pays the treasury correctly can still send the buyer's
+    the outputs go, and the sell leaf constrains only its own output slots
+    (2k and 2k+1 on fee-free sales; 4k+1, 4k+2 and 4k+3 on fee-split sales) --
+    so a transaction that satisfies the covenant can still send the buyer's
     tokens and all their change somewhere else and remain perfectly valid. The
     only defence is to look, which the browser does (web/src/lib/eltx.js) and
-    this did not.
+    this does too.
 
     `want` names what the caller asked for: the scripts, the assets and the
     amounts, all derived here or chosen here, never taken from the response.
@@ -920,38 +932,120 @@ def _check_before_signing(hexed, want, node_decode):
             raise Fail("an output in this transaction hides its amount; do not sign it")
         return atoms(o.get("value", 0))
 
+    k = int(want.get("k") or 0)
+    fee_bps = int(want.get("fee_bps") or 0)
+    fee_spk = (want.get("fee_spk") or "").lower()
+    has_fee = bool(fee_bps > 0 and fee_spk)
+
     if len(outs) < 2:
         raise Fail("this transaction has too few outputs to be a purchase")
-    # Input 0 is the covenant, and which outpoint that is decides what the
-    # leaf's arithmetic is applied to. An input pointing anywhere else is not
-    # this sale.
+    # Input k (0 in Levo's layout) is the covenant, and which outpoint that is
+    # decides what the leaf's arithmetic is applied to. An input pointing
+    # anywhere else is not this sale.
     vin = tx.get("vin") or []
     if want.get("funding") and (
-            not vin or vin[0].get("txid") != want["funding"][0]
-            or int(vin[0].get("vout", -1)) != int(want["funding"][1])):
-        raise Fail("input 0 of this transaction is not the outpoint this sale "
-                   "rests on; do NOT sign it")
-    if spk(outs[0]) != want["treasury_spk"]:
-        raise Fail("output 0 does not pay the treasury these terms derive; "
-                   "do NOT sign this. It pays %s" % (spk(outs[0])[:24] or "nothing"))
-    if asset(outs[0]) != want["payment_asset"] or atoms_of(outs[0]) != want["payment_atoms"]:
-        raise Fail("output 0 does not pay the treasury the %s this purchase was "
-                   "priced at; do NOT sign this" % want["payment_atoms"])
+            len(vin) <= k or vin[k].get("txid") != want["funding"][0]
+            or int(vin[k].get("vout", -1)) != int(want["funding"][1])):
+        raise Fail("input %d of this transaction is not the outpoint this sale "
+                   "rests on; do NOT sign it" % k)
+
+    if has_fee:
+        treasury_idx = 4 * k + 1
+        remainder_idx = 4 * k + 2
+        fee_idx = 4 * k + 3
+        want_fee = (int(want["payment_atoms"]) * fee_bps) // 10_000
+        want_treasury = int(want["payment_atoms"]) - want_fee
+        if len(outs) <= treasury_idx:
+            raise Fail("this transaction has too few outputs for the treasury "
+                       "credit at output %d; do NOT sign it" % treasury_idx)
+        if spk(outs[treasury_idx]) != want["treasury_spk"]:
+            raise Fail("output %d does not pay the treasury these terms derive; "
+                       "do NOT sign this. It pays %s"
+                       % (treasury_idx, spk(outs[treasury_idx])[:24] or "nothing"))
+        if asset(outs[treasury_idx]) != want["payment_asset"] \
+                or atoms_of(outs[treasury_idx]) != want_treasury:
+            raise Fail("output %d does not pay the treasury the %s this purchase was "
+                       "priced at; do NOT sign this" % (treasury_idx, want_treasury))
+        if want["remainder_atoms"]:
+            if len(outs) <= remainder_idx \
+                    or spk(outs[remainder_idx]) != want["sale_spk"] \
+                    or asset(outs[remainder_idx]) != want["token_asset"] \
+                    or atoms_of(outs[remainder_idx]) != want["remainder_atoms"]:
+                raise Fail("output %d does not put the unsold remainder back at the "
+                           "sale address; do NOT sign this" % remainder_idx)
+        elif len(outs) > remainder_idx and asset(outs[remainder_idx]) == want["token_asset"]:
+            raise Fail("output %d carries the sale token on a full buy, which the "
+                       "covenant would read as an unsold remainder; do NOT sign this"
+                       % remainder_idx)
+        if want_fee > 0:
+            if len(outs) <= fee_idx:
+                raise Fail("this transaction is missing the platform fee output at "
+                           "output %d; do NOT sign it" % fee_idx)
+            if spk(outs[fee_idx]) != fee_spk:
+                raise Fail("output %d does not pay the committed platform fee collector; "
+                           "do NOT sign this. It pays %s"
+                           % (fee_idx, spk(outs[fee_idx])[:24] or "nothing"))
+            if asset(outs[fee_idx]) != want["payment_asset"] \
+                    or atoms_of(outs[fee_idx]) != want_fee:
+                raise Fail("output %d does not pay the platform fee of %s this purchase "
+                           "was priced at; do NOT sign this" % (fee_idx, want_fee))
+        mine = sum(atoms_of(o) for i, o in enumerate(outs)
+                   if (i == 4 * k or i >= 4 * k + 4)
+                   and asset(o) == want["token_asset"] and spk(o) == want["dest_spk"])
+        if mine != want["token_atoms"]:
+            raise Fail("this transaction does not send you the %d atoms of the token "
+                       "that were priced, at the address you gave; do NOT sign it"
+                       % want["token_atoms"])
+        checked = {treasury_idx}
+        if want["remainder_atoms"]:
+            checked.add(remainder_idx)
+        if want_fee > 0:
+            checked.add(fee_idx)
+        allowed_spk = (want["dest_spk"], want["change_spk"],
+                       want["sale_spk"], want["treasury_spk"])
+        stray = [o for i, o in enumerate(outs)
+                 if i not in checked and spk(o) and spk(o) not in allowed_spk]
+        if stray:
+            raise Fail("this transaction pays %d output(s) to an address you did not "
+                       "name; do NOT sign it" % len(stray))
+        return tx
+
+    treasury_idx = 2 * k
+    remainder_idx = 2 * k + 1
+    if len(outs) <= treasury_idx:
+        raise Fail("this transaction has too few outputs to be a purchase")
+    if spk(outs[treasury_idx]) != want["treasury_spk"]:
+        raise Fail("output %d does not pay the treasury these terms derive; "
+                   "do NOT sign this. It pays %s"
+                   % (treasury_idx, spk(outs[treasury_idx])[:24] or "nothing"))
+    if asset(outs[treasury_idx]) != want["payment_asset"] \
+            or atoms_of(outs[treasury_idx]) != want["payment_atoms"]:
+        raise Fail("output %d does not pay the treasury the %s this purchase was "
+                   "priced at; do NOT sign this" % (treasury_idx, want["payment_atoms"]))
     if want["remainder_atoms"]:
-        if spk(outs[1]) != want["sale_spk"] or asset(outs[1]) != want["token_asset"] \
-                or atoms_of(outs[1]) != want["remainder_atoms"]:
-            raise Fail("output 1 does not put the unsold remainder back at the "
-                       "sale address; do NOT sign this")
-    mine = sum(atoms_of(o) for o in outs[2:]
+        if len(outs) <= remainder_idx \
+                or spk(outs[remainder_idx]) != want["sale_spk"] \
+                or asset(outs[remainder_idx]) != want["token_asset"] \
+                or atoms_of(outs[remainder_idx]) != want["remainder_atoms"]:
+            raise Fail("output %d does not put the unsold remainder back at the "
+                       "sale address; do NOT sign this" % remainder_idx)
+    elif len(outs) > remainder_idx and asset(outs[remainder_idx]) == want["token_asset"]:
+        raise Fail("output %d carries the sale token on a full buy, which the "
+                   "covenant would read as an unsold remainder; do NOT sign this"
+                   % remainder_idx)
+    mine = sum(atoms_of(o) for o in outs[2 * k + 2:]
                if asset(o) == want["token_asset"] and spk(o) == want["dest_spk"])
     if mine != want["token_atoms"]:
         raise Fail("this transaction does not send you the %d atoms of the token "
                    "that were priced, at the address you gave; do NOT sign it"
                    % want["token_atoms"])
-    stray = [o for o in outs[2:] if spk(o) and spk(o) not in (want["dest_spk"],
-                                                              want["change_spk"],
-                                                              want["sale_spk"],
-                                                              want["treasury_spk"])]
+    checked = {treasury_idx}
+    if want["remainder_atoms"]:
+        checked.add(remainder_idx)
+    stray = [o for i, o in enumerate(outs)
+             if i not in checked and spk(o)
+             and spk(o) not in (want["dest_spk"], want["change_spk"],
+                                want["sale_spk"], want["treasury_spk"])]
     if stray:
         raise Fail("this transaction pays %d output(s) to an address you did not "
                    "name; do NOT sign it" % len(stray))
@@ -1086,6 +1180,16 @@ def cmd_buy(args):
     print("buying %s %s for %s"
           % (args.tokens, plain(p["ticker"]),
              U.fmt(int(plan["payment_atoms"]), _payment_decimals(p), _payment_label(p))))
+    hrp_here = (p.get("address") or "")[:(p.get("address") or "").rfind("1")] or "tb"
+    terms, cov = _derive(sale)
+    if terms.has_fee:
+        tr_atoms, pf_atoms = terms.split_payment(int(plan["payment_atoms"]))
+        fee_addr = ADDR.from_script_pubkey(terms.fee_spk.hex(), hrp_here)
+        print("  treasury     %s"
+              % U.fmt(tr_atoms, _payment_decimals(p), _payment_label(p)))
+        print("  platform fee %s (%.2f%%, %d bps -> %s)"
+              % (U.fmt(pf_atoms, _payment_decimals(p), _payment_label(p)),
+                 terms.fee_bps / 100.0, terms.fee_bps, fee_addr))
 
     pay_asset = sale["terms"]["payment_asset"]
     # A person types a label, because that is what a wallet shows them. levod
@@ -1126,10 +1230,9 @@ def cmd_buy(args):
         **({"buyer_key": buyer_xonly} if capped else {})), tok)
 
     # Before a signature exists: is this the purchase that was asked for? The
-    # covenant is rebuilt from the terms this sale published, and the
+    # covenant was rebuilt from the terms this sale published, and the
     # transaction is read with this node -- the buyer's own -- rather than
     # believed from the response that carried it.
-    terms, cov = _derive(sale)
     rest_spk = None
     if capped:
         # The state Levo shows, checked against the coin on this node: the
@@ -1144,7 +1247,6 @@ def cmd_buy(args):
     if cov.spk_hex != sale["script_pubkey"]:
         raise Fail("this sale's published address is not what its terms derive; "
                    "nothing was signed. Run `levo verify %s`" % args.slug)
-    hrp_here = (p.get("address") or "")[:(p.get("address") or "").rfind("1")] or "tb"
     _check_before_signing(built["unsigned_tx_hex"], {
         "treasury_spk": TXMOD.treasury_script_pubkey(terms).hex(),
         "sale_spk": rest_spk or cov.spk_hex,
@@ -1155,6 +1257,8 @@ def cmd_buy(args):
         "remainder_atoms": int(plan.get("remainder_atoms") or 0),
         "dest_spk": ADDR.to_script_pubkey(dest, hrp_here).hex(),
         "change_spk": ADDR.to_script_pubkey(change, hrp_here).hex(),
+        "fee_bps": terms.fee_bps,
+        "fee_spk": terms.fee_spk.hex() if terms.has_fee else None,
         "funding": ((sale.get("funding") or {}).get("txid"),
                     (sale.get("funding") or {}).get("vout"))
         if (sale.get("funding") or {}).get("txid") else None,

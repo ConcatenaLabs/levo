@@ -189,6 +189,31 @@ export function treasurySpk(terms) {
   return '00' + (prog.length / 2).toString(16).padStart(2, '0') + prog
 }
 
+// The scriptPubKey a fee-split sale's platform fee output pays, or '' when
+// fee split is disabled.
+export function feeSpk(terms) {
+  if (!terms || !(Number(terms.fee_bps) > 0) || !terms.fee_prog) return ''
+  const prog = terms.fee_prog
+  if (Number(terms.fee_ver ?? 1) === 1) return '5120' + prog
+  return '00' + (prog.length / 2).toString(16).padStart(2, '0') + prog
+}
+
+// Split a payment amount into treasury and platform fee shares using the same
+// floor rounding the covenant script enforces: fee = floor(total * bps / 10000).
+export function splitPayment(paymentAtoms, terms) {
+  const total = big(paymentAtoms)
+  const bps = BigInt(Number((terms && terms.fee_bps) || 0))
+  if (bps <= 0n || !(terms && terms.fee_prog)) return { treasury: total, fee: 0n }
+  const fee = (total * bps) / 10000n
+  return { treasury: total - fee, fee }
+}
+
+export function bpsPercent(bps) {
+  const n = Number(bps || 0)
+  if (!n) return '0%'
+  return (n / 100).toLocaleString('en-US', { maximumFractionDigits: 2 }) + '%'
+}
+
 // What a tier lets you do, from the tier itself. An operator's blurb is
 // flavour on top; the figures and the units come from the deployment, so a
 // card can never quote a ticker the chain does not use.
