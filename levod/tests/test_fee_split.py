@@ -1150,10 +1150,11 @@ def _check_fee_http(t, app, status, cache):
 def _app_env(td, name, **env):
     """Set exactly the LEVOD_* settings these checks are about."""
     import os
-    for k in ("LEVOD_FEE_BPS", "LEVOD_FEE_ADDRESS", "LEVOD_HRP", "LEVOD_CHAIN"):
+    for k in ("LEVOD_FEE_BPS", "LEVOD_FEE_ADDRESS", "LEVOD_HRP", "LEVOD_CHAIN", "LEVOD_WEBROOT", "LEVOD_API_ONLY"):
         os.environ.pop(k, None)
     os.environ["LEVOD_STATE"] = str(Path(td) / ("%s.json" % name))
     os.environ["LEVOD_PAYMENT_ASSET"] = USDX
+    os.environ["LEVOD_API_ONLY"] = "1"
     for k, v in env.items():
         os.environ[k] = v
 
