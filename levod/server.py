@@ -114,6 +114,12 @@ def _refuse_setting(name, raw, wanted):
                      "starting: a setting it cannot read is a deployment "
                      "running on figures nobody chose.\n" % (name, raw, wanted))
     raise SystemExit(ST.BAD_STATE_EXIT)
+
+
+class FeeMisconfigured(RuntimeError):
+    """LEVOD_FEE_ADDRESS=staker-fee-drip met a network it has no address on."""
+
+
 # What /api/health will name, and how much of an error it will quote. A health
 # answer is a fixed-size fact about the service, not a report that grows with
 # the platform: whatever is watching it reads it every few seconds.
@@ -324,21 +330,35 @@ class App:
         self.fee_bps = _setting("LEVOD_FEE_BPS", 0, int, least=0)
         if self.fee_bps >= 10_000:
             _refuse_setting("LEVOD_FEE_BPS", str(self.fee_bps), "between 0 and 9999 basis points")
-        self.fee_address = (os.environ.get("LEVOD_FEE_ADDRESS") or "").strip() or None
+        self._fee_address_raw = (os.environ.get("LEVOD_FEE_ADDRESS") or "").strip() or None
+        self._fee_alias = bool(self._fee_address_raw
+                               and self._fee_address_raw.lower() == ADDR.STAKER_FEE_DRIP_ALIAS)
+        self._fee_logged = None
         if self.fee_bps > 0:
-            if not self.fee_address:
+            if not self._fee_address_raw:
                 _refuse_setting("LEVOD_FEE_ADDRESS", "",
-                                "a Sequentia address when LEVOD_FEE_BPS is non-zero")
-            # If LEVOD_HRP is unset and the node is not reachable yet at startup,
-            # defer exact HRP matching so levod does not exit 78 on a boot race;
-            # still validate address syntax, witness version, and curve point now.
-            expected_hrp = self.hrp if (self._hrp_env or self._chain is not None) else None
-            try:
-                fver, fprog = ADDR.witness_program(self.fee_address, expected_hrp)
-            except ValueError as e:
-                _refuse_setting("LEVOD_FEE_ADDRESS", self.fee_address, str(e))
+                                "a Sequentia address (or %r) when LEVOD_FEE_BPS is non-zero"
+                                % ADDR.STAKER_FEE_DRIP_ALIAS)
+            if self._fee_alias:
+                # The preset is the same witness-v1 program on every network;
+                # only its prefix depends on the chain. A network that is known
+                # now and has no StakerFeeDrip address stops levod here. One
+                # not known yet (the node lost the boot race and neither
+                # LEVOD_HRP nor LEVOD_CHAIN is set) is resolved when it answers.
+                self._check_fee_alias_network()
+                fver = ADDR.STAKER_FEE_DRIP_WITNESS_VER
+                fprog = ADDR.STAKER_FEE_DRIP_PROGRAM_HEX
+            else:
+                # If LEVOD_HRP is unset and the node is not reachable yet at startup,
+                # defer exact HRP matching so levod does not exit 78 on a boot race;
+                # still validate address syntax, witness version, and curve point now.
+                expected_hrp = self.hrp if (self._hrp_env or self._chain is not None) else None
+                try:
+                    fver, fprog = ADDR.witness_program(self._fee_address_raw, expected_hrp)
+                except ValueError as e:
+                    _refuse_setting("LEVOD_FEE_ADDRESS", self._fee_address_raw, str(e))
             if fver == 1 and M.C.EC.lift_x(int(fprog, 16)) is None:
-                _refuse_setting("LEVOD_FEE_ADDRESS", self.fee_address,
+                _refuse_setting("LEVOD_FEE_ADDRESS", self._fee_address_raw,
                                 "a valid taproot curve point")
         self.market = M.Platform(self.store, self.reader, self.rails, self.node,
                                  hrp=lambda: self.hrp, payment_asset=payment_asset,
@@ -350,7 +370,8 @@ class App:
                                  leaf_operator=self.leaf_operator,
                                  local_receivers=self.local_receivers,
                                  fee_bps=self.fee_bps,
-                                 fee_address=self.fee_address,
+                                 fee_address=self._fee_address_raw,
+                                 fee_network=self._fee_network,
                                  on_stale=lambda: self.watcher and self.watcher.nudge())
         self.board_cache = {}            # (version, height, query) -> (expires, body)
         watch_node = self.node.with_timeout(WATCHER_RPC_TIMEOUT) \
@@ -423,6 +444,85 @@ class App:
             self._floor_from_chain = self._floor is not None
         return T.POS_MIN_STAKE_ATOMS if self._floor is None else self._floor
 
+    def _fee_network(self):
+        """The network 'staker-fee-drip' is resolved on, chosen exactly as `hrp`
+        chooses its prefix: LEVOD_HRP when set, else the chain the node reports
+        (or LEVOD_CHAIN while it has not answered), else None while neither is
+        known. Never falls back to 'tb'. A LEVOD_HRP that is not itself one of
+        the StakerFeeDrip prefixes raises ValueError, since every other address
+        would be encoded with it."""
+        if self._hrp_env:
+            if self._hrp_env not in ADDR.STAKER_FEE_DRIP_ADDRESSES:
+                raise ValueError(
+                    "unknown network: LEVOD_HRP %r is not a StakerFeeDrip address "
+                    "prefix (bc, tb, ert)" % self._hrp_env)
+            return self._hrp_env
+        chain = (self.chain or "").strip()
+        return chain or None
+
+    def _check_fee_alias_network(self):
+        """At startup: refuse 'staker-fee-drip' on a network that is known and
+        has no StakerFeeDrip address."""
+        try:
+            fee_net = self._fee_network()
+            if fee_net is not None:
+                ADDR.resolve_fee_address(self._fee_address_raw, fee_net)
+        except ValueError as e:
+            _refuse_setting("LEVOD_FEE_ADDRESS", self._fee_address_raw, str(e))
+
+    @property
+    def fee_address(self):
+        """The active fee collector address.
+
+        An explicit address is returned as configured, without asking anything
+        of the node. 'staker-fee-drip' is resolved for the network: None only
+        while that network is not known yet (the node has not answered and
+        neither LEVOD_HRP nor LEVOD_CHAIN is set), and FeeMisconfigured --
+        logged, never swallowed -- once the node reports a network that has no
+        StakerFeeDrip address.
+        """
+        raw = self._fee_address_raw
+        if not raw:
+            return None
+        if not self._fee_alias:
+            return raw
+        try:
+            fee_net = self._fee_network()
+            if fee_net is None:
+                return None
+            return ADDR.resolve_fee_address(raw, fee_net)
+        except ValueError as e:
+            problem = ("LEVOD_FEE_ADDRESS is %r, which cannot be resolved: %s. New "
+                       "listings are refused and the platform fee is reported as "
+                       "misconfigured until LEVOD_HRP or the node's chain is "
+                       "corrected" % (raw, e))
+            if problem != self._fee_logged:
+                self._fee_logged = problem
+                _log_error(problem)
+            raise FeeMisconfigured(problem) from e
+
+    def fee_config(self):
+        """What /api/config and /api/health say about the platform fee.
+
+        None only when the fee is off. A configured fee whose collector is not
+        resolved is reported with a null address and a `state`, never as no fee
+        at all: `pending` while the node has not reported its chain, and
+        `misconfigured` when it reported one 'staker-fee-drip' cannot serve.
+        """
+        if self.fee_bps <= 0:
+            return None
+        try:
+            address = self.fee_address
+        except FeeMisconfigured as e:
+            return {"bps": self.fee_bps, "address": None,
+                    "state": "misconfigured", "error": str(e)}
+        if address is None:
+            return {"bps": self.fee_bps, "address": None, "state": "pending",
+                    "error": "the node has not reported its chain yet, so %r is "
+                             "not resolved; new listings wait for it"
+                             % ADDR.STAKER_FEE_DRIP_ALIAS}
+        return {"bps": self.fee_bps, "address": address}
+
     @property
     def hrp(self):
         """The chain's address prefix. Derived from the chain the node reports,
@@ -492,8 +592,7 @@ class App:
             # Whether this Levo follows takes from leaves, so a buyer paying
             # from leaves is attributed (leaves.py).
             "leaves": self.leaf_operator is not None,
-            "fee": ({"bps": self.fee_bps, "address": self.fee_address}
-                    if self.fee_bps > 0 and self.fee_address else None),
+            "fee": self.fee_config(),
         }
 
     def tiers_note(self):
@@ -1100,10 +1199,16 @@ class Handler(BaseHTTPRequestHandler):
                 # answer with a traceback.
                 serving, node = False, dict(node, webroot_error=str(e))
             built = _bundle_state(app)
+            # A platform fee the operator configured and levod cannot resolve
+            # refuses every new listing; that is a broken deployment, not a
+            # fee-free one.
+            fee = app.fee_config()
+            fee_broken = bool(fee and fee.get("state") == "misconfigured")
             ok = (node["reachable"] and not stale and not failing
-                  and not write_error and serving)
+                  and not write_error and serving and not fee_broken)
             return self._json(200 if ok else 503, {
                 "service": "levod", "ok": ok, "node": node,
+                "fee": fee,
                 # No path here: nothing reads it, and an unauthenticated
                 # endpoint should not name the filesystem it runs on.
                 "app": dict({"serving": serving, "commit": app.commit}, **built),
@@ -1130,7 +1235,12 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and parts == ["config"]:
             # Labels, prefixes and links: the same answer for every visitor,
             # and the first thing every page asks for.
-            return self._json(200, app.config(), cache="public, max-age=30")
+            cfg = app.config()
+            fee = cfg.get("fee")
+            fee_broken = bool(fee and fee.get("state") == "misconfigured")
+            if fee_broken:
+                return self._json(503, cfg, cache="no-store")
+            return self._json(200, cfg, cache="public, max-age=30")
 
         if method == "GET" and parts == ["tiers"]:
             return self._json(200, cache="public, max-age=30", payload={

@@ -210,10 +210,12 @@ accept.
 
 A sale is a covenant on a public chain; Levo is a place that shows it. In a
 fee-free sale neither leaf mentions Levo, and even when a platform fee split is
-configured the collector address and rate are fixed constants compiled into
-`SELL` while `RECLAIM` remains solely under the project's key. A platform that
-is gone -- its state file lost, its server retired -- takes nothing with it
-except its own record.
+configured (for example routing `400` bps to the keyless `StakerFeeDrip`
+witness-v1 covenant via `LEVOD_FEE_ADDRESS=staker-fee-drip`, or to an explicit
+collector address) the collector scriptPubKey and rate are fixed constants
+compiled into `SELL` while `RECLAIM` remains solely under the project's key. A
+platform that is gone -- its state file lost, its server retired -- takes
+nothing with it except its own record.
 
 What the project needs is the terms the address was made of: the leaves are
 compiled from them, and the control block that proves the reclaim leaf belongs

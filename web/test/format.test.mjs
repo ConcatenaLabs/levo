@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { amount, compact, toAtoms, atomsArg, bpsPercent, closeLabel, closeIn, vestLabel, vestsAhead, isHeightClose, pricePerToken, treasurySpk, feeSpk, splitPayment, plain,
-         capitalise, big, prose, priceLabel, tierSays } from '../src/lib/format.js'
+import { amount, compact, toAtoms, atomsArg, bpsPercent, closeLabel, closeIn, vestLabel, vestsAhead, isHeightClose, pricePerToken, treasurySpk, feeSpk, isStakerFeeDrip, splitPayment, plain,
+         capitalise, big, prose, priceLabel, tierSays, STAKER_FEE_DRIP_PROGRAM_HEX, STAKER_FEE_DRIP_SPK_HEX, DEFAULT_STAKER_FEE_DRIP_BPS } from '../src/lib/format.js'
 import { xFor, yFor } from '../src/lib/beam.js'
 import { addressOf, encodeSegwit, scriptForAddress } from '../src/lib/bech32.js'
 
@@ -127,6 +127,28 @@ test('feeSpk, splitPayment, and bpsPercent match the covenant split rule', () =>
   assert.equal(bpsPercent(400), '4%')
   assert.equal(bpsPercent(250), '2.5%')
   assert.equal(bpsPercent(0), '0%')
+})
+
+test('StakerFeeDrip constants and Bech32m round-trip across networks', () => {
+  assert.equal(STAKER_FEE_DRIP_PROGRAM_HEX, '583c3a46f329e53f91c25e80802b3c5a6a6754599c24e52ba1c989039c9c8c4c')
+  assert.equal(STAKER_FEE_DRIP_SPK_HEX, '5120583c3a46f329e53f91c25e80802b3c5a6a6754599c24e52ba1c989039c9c8c4c')
+  assert.equal(DEFAULT_STAKER_FEE_DRIP_BPS, 400)
+
+  const cases = [
+    ['tb', 'tb1ptq7r53hn98jnlywzt6qgq2eutf4xw4zensjw22apexys88yu33xqc7ashq'],
+    ['ert', 'ert1ptq7r53hn98jnlywzt6qgq2eutf4xw4zensjw22apexys88yu33xqy5lgt7'],
+    ['bc', 'bc1ptq7r53hn98jnlywzt6qgq2eutf4xw4zensjw22apexys88yu33xq0ktld0'],
+  ]
+  for (const [hrp, addr] of cases) {
+    assert.equal(scriptForAddress(addr, hrp), STAKER_FEE_DRIP_SPK_HEX, hrp + ' decodes to STAKER_FEE_DRIP_SPK_HEX')
+    assert.equal(addressOf(STAKER_FEE_DRIP_SPK_HEX, hrp), addr, hrp + ' encodes to pinned address')
+  }
+
+  assert.equal(isStakerFeeDrip(STAKER_FEE_DRIP_SPK_HEX), true)
+  assert.equal(isStakerFeeDrip({ fee_bps: 400, fee_prog: STAKER_FEE_DRIP_PROGRAM_HEX, fee_ver: 1 }), true)
+  assert.equal(isStakerFeeDrip({ fee_bps: 0, fee_prog: STAKER_FEE_DRIP_PROGRAM_HEX, fee_ver: 1 }), false)
+  assert.equal(isStakerFeeDrip({ fee_bps: 400, fee_prog: 'aa'.repeat(32), fee_ver: 1 }), false)
+  assert.equal(isStakerFeeDrip(null), false)
 })
 
 test('plain drops the separators a command cannot take', () => {

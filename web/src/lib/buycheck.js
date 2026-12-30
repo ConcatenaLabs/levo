@@ -18,7 +18,7 @@
 
 import { outputsOf } from './eltx.js'
 import { scriptForAddress } from './bech32.js'
-import { amount, big, feeSpk, splitPayment, treasurySpk } from './format.js'
+import { amount, big, feeSpk, isStakerFeeDrip, splitPayment, treasurySpk } from './format.js'
 
 export function buyDisagreements(built, plan, sale, project, funding, hrp) {
   const out = []
@@ -76,7 +76,10 @@ export function buyDisagreements(built, plan, sale, project, funding, hrp) {
   if (hasFee && wantFee > 0n) {
     const feeOut = outputs[feeIdx]
     if (!feeOut || feeOut.script_pubkey !== feeTarget) {
-      out.push('output ' + feeIdx + ' does not pay the committed platform fee collector')
+      const collector = isStakerFeeDrip(feeTarget)
+        ? 'committed StakerFeeDrip platform fee collector'
+        : 'committed platform fee collector'
+      out.push('output ' + feeIdx + ' does not pay the ' + collector)
     } else if (feeOut.asset !== terms.payment_asset) {
       out.push('the platform fee would be paid in an asset that is not the sale\'s')
     } else if (feeOut.atoms !== wantFee) {

@@ -619,9 +619,9 @@ def cmd_verify(args):
     else:
         print("funding        none published; the sale is a draft")
     if terms.has_fee:
-        fee_addr = ADDR.from_script_pubkey(terms.fee_spk.hex(), hrp)
         print("platform fee   %.2f%% (%d bps -> %s)"
-              % (terms.fee_bps / 100.0, terms.fee_bps, fee_addr))
+              % (terms.fee_bps / 100.0, terms.fee_bps,
+                 _format_fee_dest(terms.fee_spk.hex(), hrp)))
     print("internal key   NUMS (no key path)")
     # The address is made of some of the terms and not others, and saying "these
     # terms" without that distinction claims the chain enforces an amount it
@@ -763,10 +763,23 @@ def cmd_create(args):
     t_out = (r["project"].get("sale") or {}).get("terms") or {}
     if t_out.get("fee_bps") and t_out.get("fee_prog"):
         hrp_out = lock["address"][:lock["address"].rfind("1")] if "1" in lock["address"] else "tb"
-        fee_addr = ADDR.encode_segwit(hrp_out, int(t_out.get("fee_ver", 1)),
-                                      bytes.fromhex(t_out["fee_prog"]))
+        fver_out = int(t_out.get("fee_ver", 1))
+        fprog_bytes = bytes.fromhex(t_out["fee_prog"])
+        # The server's own witness version, whatever it is: coercing it would
+        # print an address for a script the covenant does not commit to.
+        fee_addr = ADDR.encode_segwit(hrp_out, fver_out, fprog_bytes)
+        if (fver_out == ADDR.STAKER_FEE_DRIP_WITNESS_VER
+                and fprog_bytes == bytes.fromhex(ADDR.STAKER_FEE_DRIP_PROGRAM_HEX)):
+            fee_addr += " [StakerFeeDrip]"
         print("platform fee: %.2f%% (%d bps -> %s)"
               % (int(t_out["fee_bps"]) / 100.0, int(t_out["fee_bps"]), fee_addr))
+
+
+def _format_fee_dest(fee_spk_hex, hrp):
+    fee_addr = ADDR.from_script_pubkey(fee_spk_hex, hrp)
+    if ADDR.is_staker_fee_drip_spk(fee_spk_hex):
+        return "%s [StakerFeeDrip]" % fee_addr
+    return fee_addr
 
 
 def _send_explicit(address, atoms_, asset, fee_asset):
@@ -982,9 +995,12 @@ def _check_before_signing(hexed, want, node_decode):
                 raise Fail("this transaction is missing the platform fee output at "
                            "output %d; do NOT sign it" % fee_idx)
             if spk(outs[fee_idx]) != fee_spk:
-                raise Fail("output %d does not pay the committed platform fee collector; "
+                collector = ("committed StakerFeeDrip platform fee collector"
+                             if ADDR.is_staker_fee_drip_spk(fee_spk)
+                             else "committed platform fee collector")
+                raise Fail("output %d does not pay the %s; "
                            "do NOT sign this. It pays %s"
-                           % (fee_idx, spk(outs[fee_idx])[:24] or "nothing"))
+                           % (fee_idx, collector, spk(outs[fee_idx])[:24] or "nothing"))
             if asset(outs[fee_idx]) != want["payment_asset"] \
                     or atoms_of(outs[fee_idx]) != want_fee:
                 raise Fail("output %d does not pay the platform fee of %s this purchase "
@@ -1184,12 +1200,12 @@ def cmd_buy(args):
     terms, cov = _derive(sale)
     if terms.has_fee:
         tr_atoms, pf_atoms = terms.split_payment(int(plan["payment_atoms"]))
-        fee_addr = ADDR.from_script_pubkey(terms.fee_spk.hex(), hrp_here)
+        fee_dest = _format_fee_dest(terms.fee_spk.hex(), hrp_here)
         print("  treasury     %s"
               % U.fmt(tr_atoms, _payment_decimals(p), _payment_label(p)))
         print("  platform fee %s (%.2f%%, %d bps -> %s)"
               % (U.fmt(pf_atoms, _payment_decimals(p), _payment_label(p)),
-                 terms.fee_bps / 100.0, terms.fee_bps, fee_addr))
+                 terms.fee_bps / 100.0, terms.fee_bps, fee_dest))
 
     pay_asset = sale["terms"]["payment_asset"]
     # A person types a label, because that is what a wallet shows them. levod

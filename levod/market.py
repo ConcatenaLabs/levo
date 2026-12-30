@@ -719,7 +719,7 @@ class Platform:
                  watcher_receiver_timeout=WATCHER_RECEIVER_TIMEOUT,
                  watcher_sale_lot_budget=WATCHER_SALE_LOT_BUDGET,
                  watcher_total_lot_budget=WATCHER_TOTAL_LOT_BUDGET,
-                 fee_bps=0, fee_address=None):
+                 fee_bps=0, fee_address=None, fee_network=None):
         self.store = store
         self.stake = stake_reader
         self.rails = rails
@@ -728,12 +728,17 @@ class Platform:
         # whose node was down at startup does not know its chain yet, and the
         # answer must not be frozen at that moment.
         self._hrp = hrp
+        self._fee_network = fee_network
         self.fee_bps = int(fee_bps or 0)
         if not 0 <= self.fee_bps < C.FEE_BPS_DENOM:
             raise ValueError("fee_bps must be between 0 and %d" % (C.FEE_BPS_DENOM - 1))
-        self.fee_address = (str(fee_address).strip() if fee_address else None) or None
-        if self.fee_bps > 0 and not self.fee_address:
+        self._fee_address = (str(fee_address).strip() if fee_address else None) or None
+        if self.fee_bps > 0 and not self._fee_address:
             raise ValueError("fee_address is required when fee_bps is non-zero")
+        if self.fee_bps > 0 and self._fee_address.lower() == ADDR.STAKER_FEE_DRIP_ALIAS:
+            net_src = self._fee_network if self._fee_network is not None else self._hrp
+            if not callable(net_src):
+                ADDR.resolve_fee_address(self._fee_address, net_src)
         self.payment_asset = (payment_asset or (rails.payment_asset if rails else None)
                               or DEFAULT_PAYMENT_ASSET).lower()
         self.payment_label = payment_label or (rails.payment_label if rails else None) or "USDX"
@@ -1138,9 +1143,10 @@ class Platform:
         # into every new ordinary/Lightning sale covenant so the chain itself
         # routes the commission to the collector and the rest to the treasury.
         # When platform fees are disabled, refuse lister-supplied fee parameters.
-        if self.fee_bps > 0 and self.fee_address and terms_json.get("allocations") is None:
+        if self.fee_bps > 0 and self._fee_address and terms_json.get("allocations") is None:
             try:
-                fver, fprog = ADDR.witness_program(self.fee_address, self.hrp)
+                resolved_fee = self._resolve_fee_address()
+                fver, fprog = ADDR.witness_program(resolved_fee, self.hrp)
             except ValueError as e:
                 raise PlatformError("platform fee address: %s" % e)
             terms_json["fee_bps"] = self.fee_bps
@@ -2711,6 +2717,25 @@ class Platform:
     @property
     def hrp(self):
         return self._hrp() if callable(self._hrp) else self._hrp
+
+    def _resolve_fee_address(self):
+        if not self._fee_address:
+            return None
+        # An explicit address is what it says: the network is only asked for
+        # when the symbolic preset has to be expanded.
+        if self._fee_address.lower() != ADDR.STAKER_FEE_DRIP_ALIAS:
+            return self._fee_address
+        net_src = self._fee_network if self._fee_network is not None else self._hrp
+        net = net_src() if callable(net_src) else net_src
+        if net is None:
+            raise ValueError("the node has not reported its chain yet, so %r cannot "
+                             "be resolved; set LEVOD_HRP or LEVOD_CHAIN, or retry "
+                             "once the node answers" % ADDR.STAKER_FEE_DRIP_ALIAS)
+        return ADDR.resolve_fee_address(self._fee_address, net)
+
+    @property
+    def fee_address(self):
+        return self._resolve_fee_address()
 
     def _project(self, slug):
         p = self.projects.get(slug)

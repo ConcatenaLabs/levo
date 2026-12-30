@@ -3,7 +3,7 @@ import { api } from '../lib/api'
 import { hasProvider, getUtxos, getAddress, broadcastHex, signPset, broadcastPset,
          supportsPset, friendly } from '../lib/wallet'
 import { useStore } from '../lib/store'
-import { amount, atomsArg, big, bpsPercent, capitalise, feeSpk, plain, positive, shortHex, splitPayment, timeLabel, toAtoms } from '../lib/format'
+import { amount, atomsArg, big, bpsPercent, capitalise, feeSpk, isStakerFeeDrip, plain, positive, shortHex, splitPayment, timeLabel, toAtoms } from '../lib/format'
 import { outputsOf } from '../lib/eltx'
 import { addressOf } from '../lib/bech32'
 import { buyDisagreements } from '../lib/buycheck'
@@ -406,11 +406,12 @@ export default function BuyFlow({ project, tier, onSettled }) {
             {Number(sale.terms.fee_bps) > 0 && sale.terms.fee_prog && (() => {
               const split = splitPayment(plan.payment_atoms, sale.terms)
               const feeAddr = addressOf(feeSpk(sale.terms), hrp)
+              const drip = isStakerFeeDrip(sale.terms)
               return (
                 <>
                   <div className="kv"><span>To project treasury</span><b>{amount(split.treasury, payment.decimals)} {label}</b></div>
                   <div className="kv">
-                    <span>Platform fee ({bpsPercent(sale.terms.fee_bps)})</span>
+                    <span>Platform fee ({bpsPercent(sale.terms.fee_bps)}{drip ? ' · StakerFeeDrip' : ''})</span>
                     <b>{amount(split.fee, payment.decimals)} {label}</b>
                     {feeAddr && <span className="dim small mono">{shortHex(feeAddr, 10, 6)}</span>}
                   </div>
