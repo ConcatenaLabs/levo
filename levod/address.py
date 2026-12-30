@@ -325,3 +325,88 @@ def hrp_for(chain, default="tb"):
     address on it with a testnet prefix, and a wallet would refuse them all.
     """
     return CHAIN_HRP.get(str(chain).lower(), default)
+
+
+# Canonical keyless StakerFeeDrip witness-v1 covenant.
+STAKER_FEE_DRIP_ALIAS = "staker-fee-drip"
+STAKER_FEE_DRIP_WITNESS_VER = 1
+STAKER_FEE_DRIP_PROGRAM_HEX = "583c3a46f329e53f91c25e80802b3c5a6a6754599c24e52ba1c989039c9c8c4c"
+STAKER_FEE_DRIP_SPK_HEX = "5120" + STAKER_FEE_DRIP_PROGRAM_HEX
+DEFAULT_STAKER_FEE_DRIP_BPS = 400
+
+STAKER_FEE_DRIP_ADDRESSES = {
+    "bc": "bc1ptq7r53hn98jnlywzt6qgq2eutf4xw4zensjw22apexys88yu33xq0ktld0",
+    "tb": "tb1ptq7r53hn98jnlywzt6qgq2eutf4xw4zensjw22apexys88yu33xqc7ashq",
+    "ert": "ert1ptq7r53hn98jnlywzt6qgq2eutf4xw4zensjw22apexys88yu33xqy5lgt7",
+}
+
+
+def staker_fee_drip_address(network):
+    """The canonical Bech32m StakerFeeDrip address for `network` (a chain name
+    in CHAIN_HRP or a supported unblinded HRP in {'bc', 'tb', 'ert'}).
+
+    Only the chain names CHAIN_HRP knows are accepted, so the prefix chosen
+    here is always the one the server encodes every other address with.
+
+    Unknown or missing networks raise ValueError loudly rather than falling
+    back to a testnet prefix.
+    """
+    if not isinstance(network, str) or not network.strip():
+        raise ValueError(
+            "unknown network %r for StakerFeeDrip; expected a supported "
+            "Sequentia chain name or HRP (bc, tb, ert)" % (network,))
+    key = network.strip().lower()
+    hrp = key if key in STAKER_FEE_DRIP_ADDRESSES else CHAIN_HRP.get(key)
+    if hrp not in STAKER_FEE_DRIP_ADDRESSES:
+        raise ValueError(
+            "unknown network %r for StakerFeeDrip; expected a supported "
+            "Sequentia chain name or HRP (bc, tb, ert)" % network)
+    return STAKER_FEE_DRIP_ADDRESSES[hrp]
+
+
+def resolve_fee_address(fee_address, network=None):
+    """Resolve `fee_address`, expanding the symbolic preset 'staker-fee-drip'
+    to the active network's canonical StakerFeeDrip Bech32m address."""
+    if fee_address is None:
+        return None
+    raw = str(fee_address).strip()
+    if not raw:
+        return None
+    if raw.lower() == STAKER_FEE_DRIP_ALIAS:
+        return staker_fee_drip_address(network)
+    return raw
+
+
+def is_staker_fee_drip_spk(spk):
+    """Whether `spk` (bytes or hex string) is the canonical StakerFeeDrip scriptPubKey."""
+    if spk is None:
+        return False
+    if isinstance(spk, (bytes, bytearray)):
+        hexed = bytes(spk).hex()
+    elif isinstance(spk, str):
+        hexed = spk.strip().lower()
+    else:
+        return False
+    return hexed == STAKER_FEE_DRIP_SPK_HEX
+
+
+def is_staker_fee_drip_address(addr):
+    """Whether `addr` decodes to the canonical StakerFeeDrip witness-v1 output."""
+    try:
+        got_hrp, witver, prog = decode(addr)
+    except ValueError:
+        return False
+    return (got_hrp in STAKER_FEE_DRIP_ADDRESSES
+            and witver == STAKER_FEE_DRIP_WITNESS_VER
+            and prog.hex() == STAKER_FEE_DRIP_PROGRAM_HEX)
+
+
+def _check_staker_fee_drip():
+    for hrp, addr in STAKER_FEE_DRIP_ADDRESSES.items():
+        if to_script_pubkey(addr, hrp).hex() != STAKER_FEE_DRIP_SPK_HEX:
+            raise RuntimeError("StakerFeeDrip address drift for %s" % hrp)
+        if from_script_pubkey(STAKER_FEE_DRIP_SPK_HEX, hrp) != addr:
+            raise RuntimeError("StakerFeeDrip encoder drift for %s" % hrp)
+
+
+_check_staker_fee_drip()

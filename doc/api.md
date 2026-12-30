@@ -401,9 +401,10 @@ is refused there: each of its buyers is recorded by its take.
 
 ## Operating
 
-**`GET /api/health`** → `{ok, node, watcher, state_file, app}`. `ok` is false
+**`GET /api/health`** → `{ok, node, fee, watcher, state_file, app}`. `ok` is false
 when the node is unreachable, the watcher has stalled or is failing every poll,
-the state file cannot be written, or the built app has gone missing. This is the
+the state file cannot be written, the built app has gone missing, or a
+configured platform fee cannot be resolved (`fee.state` is `misconfigured`). This is the
 endpoint to point an uptime check at, so its answer is a fixed size whatever
 the platform holds: `watcher.unverified_sales` names at most twenty sales with
 `watcher.unverified_total` beside it, and the errors it quotes are cut. The
@@ -445,7 +446,15 @@ table's price for a bitcoin. Every amount the app shows is converted with it.
 **`GET /api/config`**, **`GET /api/tiers`**, **`GET /api/rails`** → the labels,
 prefixes, links, tier table and payment rails this deployment runs with,
 including how many decimal places the payment asset divides into. They
-change rarely and may be held for half a minute.
+change rarely and may be held for half a minute. `/api/config`'s `fee` is null
+only when no platform fee is configured; otherwise it is `{bps, address}`, or,
+while `LEVOD_FEE_ADDRESS=staker-fee-drip` is unresolved, `{bps, address: null,
+state, error}` with `state` `pending` (the node has not reported its chain) or
+`misconfigured` (it reported a chain with no StakerFeeDrip address, and new
+listings are refused). When `fee.state` is `misconfigured`, `GET /api/config`
+returns HTTP 503 with `Cache-Control: no-store` and the full configuration,
+including the fee diagnostics. Otherwise it returns HTTP 200 with
+`Cache-Control: public, max-age=30`.
 
 **`POST /api/projects/<slug>/flag`** `{hidden?, notice?}` (session, an account
 in `LEVOD_OPERATORS`) takes a listing off the board or puts a notice on its

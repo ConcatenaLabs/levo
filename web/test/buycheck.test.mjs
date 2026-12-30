@@ -7,6 +7,7 @@ import { readFileSync } from 'node:fs'
 import { buyDisagreements } from '../src/lib/buycheck.js'
 import { outputsOf } from '../src/lib/eltx.js'
 import { addressOf } from '../src/lib/bech32.js'
+import { STAKER_FEE_DRIP_PROGRAM_HEX, STAKER_FEE_DRIP_SPK_HEX } from '../src/lib/format.js'
 
 const plainFix = JSON.parse(readFileSync('test/fixtures/buy.json', 'utf8'))
 const splitFix = JSON.parse(readFileSync('test/fixtures/buy_fee_split.json', 'utf8'))
@@ -113,4 +114,34 @@ test('buyDisagreements rejects tampered fee-split buys', () => {
   const badFullFee = replaceOnce(f.hex, f.terms.fee_prog, 'ef'.repeat(32))
   const e6 = buyDisagreements({ unsigned_tx_hex: badFullFee }, f.plan, fSale, project, fFunding, 'tb')
   assert.ok(e6.some((m) => /platform fee collector/.test(m)), 'rejects wrong fee collector on full buy: ' + e6)
+})
+
+test('buyDisagreements validates StakerFeeDrip destination and rejects 1-atom underpayment or wrong script', () => {
+  const c = splitFix.partial
+  const dripTerms = { ...c.terms, fee_bps: 400, fee_prog: STAKER_FEE_DRIP_PROGRAM_HEX, fee_ver: 1 }
+  const dripHex = replaceOnce(c.hex, c.terms.fee_prog, STAKER_FEE_DRIP_PROGRAM_HEX)
+  const outs = outputsOf(dripHex)
+  assert.equal(outs[3].script, STAKER_FEE_DRIP_SPK_HEX)
+
+  const sale = { script_pubkey: c.sale_script_pubkey, terms: dripTerms }
+  const funding = { token_addr: c.token_addr, change_addr: c.change_addr }
+  const project = { ticker: 'GLD', decimals: 8 }
+
+  // Honest 400 bps StakerFeeDrip buy passes cleanly.
+  assert.deepEqual(buyDisagreements({ unsigned_tx_hex: dripHex }, c.plan, sale, project, funding, 'tb'), [])
+
+  // Wrong fee script on a StakerFeeDrip sale is refused and names StakerFeeDrip.
+  const wrongFeeScript = replaceOnce(dripHex, STAKER_FEE_DRIP_PROGRAM_HEX, 'fe'.repeat(32))
+  const eScript = buyDisagreements({ unsigned_tx_hex: wrongFeeScript }, c.plan, sale, project, funding, 'tb')
+  assert.ok(eScript.some((m) => /StakerFeeDrip/.test(m) && /platform fee collector/.test(m)),
+            'names StakerFeeDrip on fee script mismatch: ' + eScript)
+
+  // 1-atom fee underpayment in raw Elements explicit value (0x01 + 8-byte big-endian feeAtoms -> feeAtoms - 1n).
+  const feeAtoms = outs[3].atoms
+  const wantFeeHex = '01' + feeAtoms.toString(16).padStart(16, '0')
+  const shortFeeHex = '01' + (feeAtoms - 1n).toString(16).padStart(16, '0')
+  const underpaidHex = replaceOnce(dripHex, wantFeeHex, shortFeeHex)
+  const eUnder = buyDisagreements({ unsigned_tx_hex: underpaidHex }, c.plan, sale, project, funding, 'tb')
+  assert.ok(eUnder.some((m) => /platform fee amount/.test(m)),
+            'rejects 1-atom StakerFeeDrip underpayment: ' + eUnder)
 })

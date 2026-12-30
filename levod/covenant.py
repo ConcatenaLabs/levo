@@ -51,9 +51,18 @@ import re
 import json
 from pathlib import Path
 
+import address as ADDR
 import script as K
 import secp256k1 as EC
 from script import Op, NUMS
+
+STAKER_FEE_DRIP_ALIAS = ADDR.STAKER_FEE_DRIP_ALIAS
+STAKER_FEE_DRIP_WITNESS_VER = ADDR.STAKER_FEE_DRIP_WITNESS_VER
+STAKER_FEE_DRIP_PROGRAM_HEX = ADDR.STAKER_FEE_DRIP_PROGRAM_HEX
+STAKER_FEE_DRIP_SPK_HEX = ADDR.STAKER_FEE_DRIP_SPK_HEX
+STAKER_FEE_DRIP_ADDRESSES = ADDR.STAKER_FEE_DRIP_ADDRESSES
+DEFAULT_STAKER_FEE_DRIP_BPS = ADDR.DEFAULT_STAKER_FEE_DRIP_BPS
+staker_fee_drip_address = ADDR.staker_fee_drip_address
 
 VECTORS_PATH = Path(__file__).with_name("vectors.json")
 
@@ -486,6 +495,12 @@ class SaleTerms:
     @property
     def has_fee(self):
         return bool(self.fee_bps > 0 and self.fee_prog)
+
+    @property
+    def is_staker_fee_drip(self):
+        return bool(self.has_fee
+                    and self.fee_ver == STAKER_FEE_DRIP_WITNESS_VER
+                    and self.fee_prog == STAKER_FEE_DRIP_PROGRAM_HEX)
 
     @property
     def slot_stride(self):

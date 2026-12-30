@@ -189,6 +189,11 @@ export function treasurySpk(terms) {
   return '00' + (prog.length / 2).toString(16).padStart(2, '0') + prog
 }
 
+// Canonical keyless StakerFeeDrip witness-v1 output.
+export const STAKER_FEE_DRIP_PROGRAM_HEX = '583c3a46f329e53f91c25e80802b3c5a6a6754599c24e52ba1c989039c9c8c4c'
+export const STAKER_FEE_DRIP_SPK_HEX = '5120' + STAKER_FEE_DRIP_PROGRAM_HEX
+export const DEFAULT_STAKER_FEE_DRIP_BPS = 400
+
 // The scriptPubKey a fee-split sale's platform fee output pays, or '' when
 // fee split is disabled.
 export function feeSpk(terms) {
@@ -196,6 +201,16 @@ export function feeSpk(terms) {
   const prog = terms.fee_prog
   if (Number(terms.fee_ver ?? 1) === 1) return '5120' + prog
   return '00' + (prog.length / 2).toString(16).padStart(2, '0') + prog
+}
+
+// Whether a sale's committed fee output (or a raw scriptPubKey) targets the
+// canonical keyless StakerFeeDrip witness-v1 covenant.
+export function isStakerFeeDrip(termsOrSpk) {
+  if (!termsOrSpk) return false
+  if (typeof termsOrSpk === 'string') {
+    return termsOrSpk.toLowerCase() === STAKER_FEE_DRIP_SPK_HEX
+  }
+  return feeSpk(termsOrSpk).toLowerCase() === STAKER_FEE_DRIP_SPK_HEX
 }
 
 // Split a payment amount into treasury and platform fee shares using the same

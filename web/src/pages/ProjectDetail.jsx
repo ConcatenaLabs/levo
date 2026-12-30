@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { api } from '../lib/api'
 import { useStore } from '../lib/store'
-import { amount, big, bpsPercent, capitalise, closeIn, closeLabel, compact, feeSpk, positive, priceLabel, prose, shortHex, timeLabel, treasurySpk } from '../lib/format'
+import { amount, big, bpsPercent, capitalise, closeIn, closeLabel, compact, feeSpk, isStakerFeeDrip, positive, priceLabel, prose, shortHex, timeLabel, treasurySpk } from '../lib/format'
 import { addressOf } from '../lib/bech32'
 import { Copy, Hex, Notice, usePageTitle, useReread } from '../components/ui'
 import SignIn from '../components/SignIn'
@@ -56,12 +56,12 @@ function Terms({ project, sale }) {
             {shortHex(t.treasury_prog, 10, 6)}
           </div></td></tr>
         {feeAddr && (
-          <tr><th>Platform fee</th><td>{bpsPercent(t.fee_bps)} ({t.fee_bps} bps) <span className="dim">·</span>{' '}
+          <tr><th>Platform fee</th><td>{bpsPercent(t.fee_bps)} ({t.fee_bps} bps){isStakerFeeDrip(t) && <> <span className="dim">·</span> StakerFeeDrip</>} <span className="dim">·</span>{' '}
             <Hex value={feeAddr} href={explorer('address', feeAddr)} label="platform fee address" />
             <div className="dim small prose">
               {vests
                 ? <>recorded for Lightning settlement accounting; vesting sales have no direct on-chain sell leaf</>
-                : <>{Number(t.fee_ver ?? 1) === 1 ? 'taproot' : 'version-0'} witness program{' '}
+                : <>{isStakerFeeDrip(t) ? 'keyless StakerFeeDrip ' : ''}{Number(t.fee_ver ?? 1) === 1 ? 'taproot' : 'version-0'} witness program{' '}
                     {shortHex(t.fee_prog, 10, 6)}; compiled into the covenant so each direct buy splits payment at consensus</>}
             </div></td></tr>
         )}
