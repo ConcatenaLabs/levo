@@ -99,6 +99,11 @@ READY_JS = r"""(() => {
     && document.fonts.status === 'loaded';
 })()"""
 
+# A read that fails takes its Loading away too, and puts an error notice there.
+# No page visited here has a reason to show one.
+ERRORS_JS = """JSON.stringify(Array.from(document.querySelectorAll('.notice.bad'),
+  e => e.innerText.trim()))"""
+
 # Four faults planted on a page the audit passes, to prove the audit bites.
 PLANT_JS = """(() => {
   const i = document.createElement('img'); i.src = 'x.png'; document.body.appendChild(i);
@@ -258,15 +263,22 @@ def main():
     passed = 0
     at = "the demo server"        # the page being read, for a run that stops on it
 
-    def visit(page, path, want="true"):
-        """Open a page and wait until it says it is ready, and `want` holds."""
+    def visit(page, path, want="true", label=""):
+        """Open a page and wait until it says it is ready, and `want` holds.
+        An error notice on it is a failure. `label` says which pass this is."""
         nonlocal at
-        at = path
+        at = path + (" (%s)" % label if label else "")
         page.go(demo.base + path, settle=0)
+        ready = READY_JS + " && " + want
         try:
-            page.wait_for(READY_JS + " && " + want, timeout=30)
-        except cdp.BrowserError:
-            failed.append("%s was not ready after 30s: %r" % (path, page.text()[:300]))
+            page.wait_for(ready, timeout=30)
+        except cdp.BrowserError as e:
+            failed.append("%s was not ready%s: %s; the page reads %r"
+                          % (at, "" if want == "true" else ", wanting " + want,
+                             str(e).replace(ready, "it"), page.text()[:300]))
+        errors = json.loads(page.eval(ERRORS_JS))
+        if errors:
+            failed.append("%s shows an error notice: %r" % (at, errors))
 
     try:
         # The demo keeps its state where it was told to, and nowhere else.
@@ -369,11 +381,13 @@ def main():
         # touch icon instead; without one a saved page shows a shrunken
         # screenshot of itself. The head declares it, the bundle rewrites its
         # address under the app's base, and it answers as a 180-pixel PNG.
+        at = "the app shell, for its touch icon"
         with _url.urlopen(demo.base + "/", timeout=10) as r:
             shell = r.read().decode("utf-8", "replace")
         m = re.search(r'<link rel="apple-touch-icon"[^>]*href="([^"]+)"', shell)
         if m:
             passed += 1
+            at = "the touch icon %s" % m.group(1)
             with _url.urlopen(demo.base + m.group(1), timeout=10) as r:
                 png = r.read()
             if png[:8] == b"\x89PNG\r\n\x1a\n" and png[16:24] == (180).to_bytes(4, "big") * 2:
@@ -396,15 +410,19 @@ def main():
             page.send("Input.dispatchKeyEvent", type="keyDown", key="Enter", code="Enter",
                       windowsVirtualKeyCode=13, text="\r", unmodifiedText="\r")
             page.send("Input.dispatchKeyEvent", type="keyUp", key="Enter", code="Enter", windowsVirtualKeyCode=13)
+            focused = "(document.activeElement && document.activeElement.id) || ''"
             try:
-                page.wait_for("!!document.activeElement && document.activeElement.id === 'challenge'", timeout=10)
-            except cdp.BrowserError:
-                pass                              # the check below says what has focus instead
-            active = page.eval("(document.activeElement && document.activeElement.id) || ''")
-            if active == "challenge":
-                passed += 1
+                page.wait_for("(%s) === 'challenge'" % focused, timeout=10)
+            except cdp.BrowserError as e:
+                failed.append("the sign-in pane opened by keyboard did not take focus (active: %r): %s"
+                              % (page.eval(focused), e))
             else:
-                failed.append("the sign-in pane opened by keyboard did not take focus (active: %r)" % active)
+                time.sleep(0.5)                   # and it has to stay there
+                active = page.eval(focused)
+                if active == "challenge":
+                    passed += 1
+                else:
+                    failed.append("the sign-in pane opened by keyboard did not keep focus (active: %r)" % active)
         finally:
             page.stop()
 
@@ -433,6 +451,7 @@ def main():
         # Chrome on Android takes a home-screen shortcut's name and icon from
         # the web manifest, not from the touch icon. Its addresses are
         # relative, so it works under any base the app is served from.
+        at = "the web manifest"
         m = re.search(r'<link rel="manifest" href="([^"]+)"', shell)
         if m:
             passed += 1
@@ -445,6 +464,7 @@ def main():
                 failed.append("the manifest is served as %r" % ctype)
             base_url = demo.base + m.group(1).rsplit("/", 1)[0] + "/"
             for icon in manifest.get("icons", []):
+                at = "the manifest icon %s" % icon.get("src")
                 with _url.urlopen(base_url + icon["src"].lstrip("./"), timeout=10) as r:
                     png = r.read()
                 side = int(icon["sizes"].split("x")[0])
@@ -484,7 +504,8 @@ def main():
                 for path in pages:
                     # The buy panel reads its rails without saying so.
                     visit(page, path, "!!document.querySelector('.rail')"
-                          if signed_in and path == "/p/helios-grid" else "true")
+                          if signed_in and path == "/p/helios-grid" else "true",
+                          label="signed in" if signed_in else "signed out")
                     if path == "/account":
                         # The second pass must be the signed-in one, or it
                         # audits the sign-in pane twice and the account never.
@@ -544,6 +565,7 @@ def main():
         # be read. These two could not: four tier names plotted along an axis
         # overprinted into one word at 320px, and the display face put the full
         # stop of the heading on a line of its own.
+        at = "opening a 300px screen"
         try:
             page = cdp.Page(chromium)
             try:
@@ -551,13 +573,14 @@ def main():
                 # out in about 305, and that is where this first broke.
                 page.send("Emulation.setDeviceMetricsOverride", width=300,
                           height=1200, deviceScaleFactor=1, mobile=True)
-                visit(page, "/")
+                visit(page, "/", label="at 300px")
                 # A heading that wraps is fine; a line with nothing on it but
                 # the full stop is what a display face this wide does at 320px
                 # when its size does not follow the viewport.
                 # A Range over the text, not the element: an element has one
                 # box however many lines its text takes, and it is the LINES
                 # that are being measured.
+                at = "/ (at 300px), the heading's lines"
                 runt = page.eval(
                     "(function(){const h=document.querySelector('.hero h1');"
                     "if(!h) return 0;"
@@ -577,6 +600,7 @@ def main():
                 # The header keeps the page's gutter when its links wrap onto
                 # their own row: a padding shorthand once zeroed it, and the
                 # wordmark sat on the screen's edge above a margined page.
+                at = "/ (at 300px), the header's gutter"
                 edge = page.eval(
                     "(function(){const b=document.querySelector('.nav .brand');"
                     "const l=document.querySelector('.nav-links');"
@@ -587,6 +611,7 @@ def main():
                     " Math.round(l.getBoundingClientRect().left-x)])})()")
                 # Every link in the header stays on one line: the row wraps
                 # whole links, never the words inside one.
+                at = "/ (at 300px), the header's links"
                 broken = page.eval(
                     "(function(){const out=[];"
                     "for(const a of document.querySelectorAll('.nav-links a')){"
@@ -608,7 +633,8 @@ def main():
                 # A listing's own words, in a row whose width a lister does
                 # not control: eighty characters with no spaces in them is a
                 # name levod accepts, and it pushed the whole board sideways.
-                visit(page, "/projects")
+                visit(page, "/projects", label="at 300px")
+                at = "/projects (at 300px), a long name on the board"
                 spill = page.eval(
                     "(function(){const r=document.querySelector('.row-name');"
                     "if(!r) return 0; r.firstChild.textContent='W'.repeat(80);"
@@ -618,7 +644,8 @@ def main():
                     failed.append("/projects: a long name pushes the board %spx sideways" % spill)
                 else:
                     passed += 1
-                visit(page, "/")
+                visit(page, "/", label="at 300px")
+                at = "/ (at 300px), the tier list"
                 shape = page.eval(
                     "(function(){const l=document.querySelector('.beam-list li');"
                     "const p=document.querySelector('.beam-labels');"
@@ -633,6 +660,7 @@ def main():
             finally:
                 page.stop()
         except Exception as e:
+            traceback.print_exc()
             failed.append("the narrow-screen checks stopped on %s: %s" % (at, e))
     except Exception as e:
         # Said as a failure, so the ones already found are still printed.
