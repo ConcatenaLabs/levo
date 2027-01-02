@@ -23,6 +23,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -86,6 +87,17 @@ A11Y_JS = r'''(() => {
   }
   return JSON.stringify(out);
 })()'''
+
+# The page's own account of whether it has finished loading. The header's account
+# link reads "\u2026" until the store has its answers, /api/me included, and every
+# panel that waits on a read says Loading until it lands. The offsetHeight lays
+# the page out first, since a font is only asked for once text needs it.
+READY_JS = r"""(() => {
+  const main = document.querySelector('#main'), me = document.querySelector('.nav-links a[href$="/account"]');
+  if (!main || !me || !main.querySelector('h1') || !document.body.offsetHeight) return false;
+  return me.textContent.trim() !== '\u2026' && !/Loading/.test(main.textContent)
+    && document.fonts.status === 'loaded';
+})()"""
 
 # Four faults planted on a page the audit passes, to prove the audit bites.
 PLANT_JS = """(() => {
@@ -244,6 +256,18 @@ def main():
     out_dir = tempfile.mkdtemp(prefix="levo-render-")
     failed = []
     passed = 0
+    at = "the demo server"        # the page being read, for a run that stops on it
+
+    def visit(page, path, want="true"):
+        """Open a page and wait until it says it is ready, and `want` holds."""
+        nonlocal at
+        at = path
+        page.go(demo.base + path, settle=0)
+        try:
+            page.wait_for(READY_JS + " && " + want, timeout=30)
+        except cdp.BrowserError:
+            failed.append("%s was not ready after 30s: %r" % (path, page.text()[:300]))
+
     try:
         # The demo keeps its state where it was told to, and nowhere else.
         # It used to put every demo on one fixed path and delete that path on
@@ -260,6 +284,7 @@ def main():
         else:
             failed.append("the demo touched the default state path although it was told another")
         for path in ROUTES:
+            at = path
             name = path.strip("/").replace("/", "-") or "home"
             painted, complaints, shot = render(chromium, demo.base + path, out_dir, name)
             if painted < MIN_INK:
@@ -281,7 +306,7 @@ def main():
         # --- a sale that holds nothing says so, in the past tense -----------
         page = cdp.Page(chromium)
         try:
-            page.go(demo.base + "/p/meridian-salt", settle=1.5)
+            visit(page, "/p/meridian-salt")
             text = page.text()
             for want in ("Last rested at", "Reclaimed in", "Nothing rests at the address now",
                          "taken back what did not sell"):
@@ -298,7 +323,7 @@ def main():
         # --- the board answers to the name the site gives it ----------------
         page = cdp.Page(chromium)
         try:
-            page.go(demo.base + "/sales", settle=1.0)
+            visit(page, "/sales")
             where = page.eval("location.pathname")
             if str(where).endswith("/projects"):
                 passed += 1
@@ -311,7 +336,7 @@ def main():
         import signhelper as SH
         page = cdp.Page(chromium)
         try:
-            page.go(demo.base + "/p/helios-grid", settle=1.5)
+            visit(page, "/p/helios-grid")
             before = page.eval("(function(){const e=document.querySelector('.hero-lede'); return e? e.innerText:''})()")
             def call(method, path, body=None, token=None):
                 req = _url.Request(demo.base + path, data=_json.dumps(body).encode() if body is not None else None,
@@ -365,14 +390,16 @@ def main():
         # Tab away. Enter on the button, then the challenge must hold focus.
         page = cdp.Page(chromium)
         try:
-            page.go(demo.base + "/account", settle=1.5)
+            visit(page, "/account")
             page.eval("(function(){const b=[...document.querySelectorAll('button')]"
                       ".find(b=>b.innerText.includes('Sign a message to continue')); b.focus(); return !!b})()")
             page.send("Input.dispatchKeyEvent", type="keyDown", key="Enter", code="Enter",
                       windowsVirtualKeyCode=13, text="\r", unmodifiedText="\r")
             page.send("Input.dispatchKeyEvent", type="keyUp", key="Enter", code="Enter", windowsVirtualKeyCode=13)
-            page.wait_for("!!document.querySelector('#challenge')", timeout=10)
-            time.sleep(0.5)
+            try:
+                page.wait_for("!!document.activeElement && document.activeElement.id === 'challenge'", timeout=10)
+            except cdp.BrowserError:
+                pass                              # the check below says what has focus instead
             active = page.eval("(document.activeElement && document.activeElement.id) || ''")
             if active == "challenge":
                 passed += 1
@@ -390,9 +417,9 @@ def main():
         stale = _A.Sessions(secret="render-test-secret", ttl=-1).issue("02" + "ab" * 32)
         page = cdp.Page(chromium)
         try:
-            page.go(demo.base + "/", settle=0.5)
+            visit(page, "/")
             page.eval("localStorage.setItem('levo.session', %s)" % _json.dumps(stale))
-            page.go(demo.base + "/account", settle=2.0)
+            visit(page, "/account")
             if "session has run out" in page.text():
                 passed += 1
             else:
@@ -439,23 +466,25 @@ def main():
         # is the suite's own, so its four planted faults are checked first.
         page = cdp.Page(chromium)
         try:
-            page.go(demo.base + "/how-it-works", settle=1.0)
+            visit(page, "/how-it-works")
             page.eval(PLANT_JS)
             planted = _json.loads(page.eval(A11Y_JS))
             if len(planted) == 4:
                 passed += 1
             else:
-                failed.append("the accessibility audit missed a planted fault: %r" % planted)
+                failed.append("/how-it-works: the accessibility audit missed a planted fault: %r" % planted)
             ch = call("POST", "/api/auth/challenge")
             tok = call("POST", "/api/auth/verify", {"message": ch["message"],
                                                    "signature": SH.sign_recoverable(sec, ch["message"])})["token"]
             pages = ROUTES + [p for p in ("/p/helios-grid", "/p/meridian-salt") if p not in ROUTES]
             for signed_in in (False, True):
                 if signed_in:
-                    page.go(demo.base + "/", settle=0.5)
+                    visit(page, "/")
                     page.eval("localStorage.setItem('levo.session', %s)" % _json.dumps(tok))
                 for path in pages:
-                    page.go(demo.base + path, settle=1.5)
+                    # The buy panel reads its rails without saying so.
+                    visit(page, path, "!!document.querySelector('.rail')"
+                          if signed_in and path == "/p/helios-grid" else "true")
                     if path == "/account":
                         # The second pass must be the signed-in one, or it
                         # audits the sign-in pane twice and the account never.
@@ -498,12 +527,12 @@ def main():
                 passed += 1
             else:
                 failed.append("health did not report an unwritable state file: %r" % h.get("state_file"))
-            page.go(demo.base + "/", settle=1.5)
+            visit(page, "/")
             text = page.eval("document.body.innerText")
             if "cannot write its own record" in text:
                 passed += 1
             else:
-                failed.append("the page did not say the record cannot be written")
+                failed.append("/ did not say the record cannot be written")
         finally:
             page.stop()
             _os.chmod(state_dir, _stat.S_IRWXU)
@@ -522,7 +551,7 @@ def main():
                 # out in about 305, and that is where this first broke.
                 page.send("Emulation.setDeviceMetricsOverride", width=300,
                           height=1200, deviceScaleFactor=1, mobile=True)
-                page.go(demo.base + "/", settle=2.0)
+                visit(page, "/")
                 # A heading that wraps is fine; a line with nothing on it but
                 # the full stop is what a display face this wide does at 320px
                 # when its size does not follow the viewport.
@@ -540,9 +569,9 @@ def main():
                     "(function(){const h=document.querySelector('.hero h1');"
                     "return h ? h.scrollWidth - h.clientWidth : 0})()")
                 if over and over > 1:
-                    failed.append("the heading overflows its column by %spx at 300px" % over)
+                    failed.append("/: the heading overflows its column by %spx at 300px" % over)
                 elif runt and runt < 30:
-                    failed.append("the heading breaks onto a line %spx wide at 300px" % runt)
+                    failed.append("/: the heading breaks onto a line %spx wide at 300px" % runt)
                 else:
                     passed += 1
                 # The header keeps the page's gutter when its links wrap onto
@@ -565,31 +594,31 @@ def main():
                     "const lines=new Set(Array.from(r.getClientRects()).filter(b=>b.width>0).map(b=>Math.round(b.top)));"
                     "if(lines.size>1) out.push(a.innerText.trim())} return JSON.stringify(out)})()")
                 if json.loads(broken or "[]"):
-                    failed.append("a header link breaks across lines at 300px: %s" % broken)
+                    failed.append("/: a header link breaks across lines at 300px: %s" % broken)
                 else:
                     passed += 1
                 if edge == "missing":
-                    failed.append("the header or the hero heading was not found at 300px")
+                    failed.append("/: the header or the hero heading was not found at 300px")
                 else:
                     off = [abs(v) for v in json.loads(edge)]
                     if max(off) > 1:
-                        failed.append("at 300px the header sits %spx off the page's gutter" % off)
+                        failed.append("/: at 300px the header sits %spx off the page's gutter" % off)
                     else:
                         passed += 1
                 # A listing's own words, in a row whose width a lister does
                 # not control: eighty characters with no spaces in them is a
                 # name levod accepts, and it pushed the whole board sideways.
-                page.go(demo.base + "/projects", settle=1.5)
+                visit(page, "/projects")
                 spill = page.eval(
                     "(function(){const r=document.querySelector('.row-name');"
                     "if(!r) return 0; r.firstChild.textContent='W'.repeat(80);"
                     "const d=document.documentElement;"
                     "return d.scrollWidth - d.clientWidth})()")
                 if spill and spill > 1:
-                    failed.append("a long name pushes the board %spx sideways" % spill)
+                    failed.append("/projects: a long name pushes the board %spx sideways" % spill)
                 else:
                     passed += 1
-                page.go(demo.base + "/", settle=1.5)
+                visit(page, "/")
                 shape = page.eval(
                     "(function(){const l=document.querySelector('.beam-list li');"
                     "const p=document.querySelector('.beam-labels');"
@@ -597,14 +626,18 @@ def main():
                     "p?getComputedStyle(p).display:'none'])})()")
                 listed, plotted = json.loads(shape or '[\"none\",\"none\"]')
                 if listed == "none" or plotted != "none":
-                    failed.append("at 300px the tiers are plotted (%s) rather than listed (%s)"
+                    failed.append("/: at 300px the tiers are plotted (%s) rather than listed (%s)"
                                   % (plotted, listed))
                 else:
                     passed += 1
             finally:
                 page.stop()
         except Exception as e:
-            failed.append("the narrow-screen checks could not run: %s" % e)
+            failed.append("the narrow-screen checks stopped on %s: %s" % (at, e))
+    except Exception as e:
+        # Said as a failure, so the ones already found are still printed.
+        traceback.print_exc()
+        failed.append("the run stopped on %s: %s" % (at, e))
     finally:
         demo.stop()
         shutil.rmtree(out_dir, ignore_errors=True)
